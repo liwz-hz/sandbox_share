@@ -1,0 +1,22 @@
+# Agent 沙箱镜像机制研究（E2B / Firecracker）
+
+围绕 E2B 开源运行时与 Firecracker 的 agent 沙箱机制做的一轮系统调研，产出六份互相引用的文档。
+
+## 文档索引（建议按此顺序阅读）
+
+| 文档 | 内容 |
+|---|---|
+| [agent-sandbox-image-research.md](agent-sandbox-image-research.md) | **行业全景**：E2B/Daytona/Modal/Docker/Cloudflare/Azure/OpenAI 等家的镜像构建方式、"是不是内存镜像"的三流派判定、冷启动 vs 快照恢复对比 |
+| [e2b-overlayfs-uffd-mechanism.md](e2b-overlayfs-uffd-mechanism.md) | **深度机制**：OverlayFS 机制与 Firecracker 交互接口、guest 内 vs 宿主侧两条 COW 路线、UFFD 页面状态机、NBD 用户态块栈、路线 A/B 主流性与厂家映射、进程装配（unshare/cgroup/netns） |
+| [e2b-orchestrator-explained.md](e2b-orchestrator-explained.md) | **白话版**：orchestrator（每节点一个的"沙箱管家"）的核心流程，用酒店/存档比喻讲清创建/运行/暂停/分叉四大阶段与五件"法宝" |
+| [e2b-uffd-lifecycle.md](e2b-uffd-lifecycle.md) | **UFFD 流程**：microVM 拉起八步、增量内存快照何时"结晶"、base+增量层链如何"合体但不合并"、uffd 底层接口与 UDS/memfd 交接源码级讲解 |
+| [e2b-mini-verification-lab.md](e2b-mini-verification-lab.md) | **动手实验**：不用装 E2B，用几条 curl + Firecracker 原生快照/UFFD 能力亲手验证全流程（内网友好） |
+| [e2b-uffd-code-reading-map.md](e2b-uffd-code-reading-map.md) | **代码走读地图**：10 站走读路线（官方示例 → E2B uffd 包 → block 栈 → Firecracker Rust 侧），函数名全部经源码验证 |
+
+## 核心结论速览
+
+- 主流 agent 沙箱的"镜像"= Dockerfile/OCI → 平台构建成模板/快照 → 创建沙箱即恢复快照；
+- microVM 系（E2B 等）的模板字面上就是**内存快照（memfile）+ rootfs + vmstate**，启动靠 userfaultfd 惰性取页 + COW 共享；
+- 磁盘侧与内存侧是同一套 COW 模式的两个实例（E2B 源码中同一 `block` 栈同时服务 UFFD 与 NBD）。
+
+信息来源：E2B 开源仓库（github.com/e2b-dev/infra）、Firecracker 官方文档与源码、Linux 内核文档、各家官方文档与博客，全部交叉验证。
