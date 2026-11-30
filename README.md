@@ -12,6 +12,7 @@
 | [e2b-uffd-lifecycle.md](e2b-uffd-lifecycle.md) | **UFFD 流程**：microVM 拉起八步、增量内存快照何时"结晶"、base+增量层链如何"合体但不合并"、uffd 底层接口与 UDS/memfd 交接源码级讲解 |
 | [e2b-mini-verification-lab.md](e2b-mini-verification-lab.md) | **动手实验**：不用装 E2B，用几条 curl + Firecracker 原生快照/UFFD 能力亲手验证全流程（内网友好） |
 | [e2b-uffd-code-reading-map.md](e2b-uffd-code-reading-map.md) | **代码走读地图**：10 站走读路线（官方示例 → E2B uffd 包 → block 栈 → Firecracker Rust 侧），函数名全部经源码验证 |
+| [firecracker-snapshot-uffd-demo-guide.md](firecracker-snapshot-uffd-demo-guide.md) | **官方资产盘点**：Firecracker 仓库自带的示例/集成测试如何覆盖"快照+uffd"完整场景（test_uffd.py 全链路、23 个快照用例、性能基准），及官方能力与 E2B 生产层的分界线 |
 
 ## 核心结论速览
 

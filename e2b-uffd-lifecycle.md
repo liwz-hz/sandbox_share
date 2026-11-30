@@ -75,9 +75,10 @@ sequenceDiagram
   ORC->>UF: ② 起 handler（uffd.New(memfile, uffd.sock)）
   ORC->>FC: ③ 起进程（unshare/netns/cgroup）+ snapshot/load{vmstate, mem_backend=Uffd}
   FC->>FC: ④ 按 vmstate 搭骨架：vCPU 寄存器/设备状态（内存不加载！）
-  FC->>UF: ⑤ 建 guest 内存 memfd，经 UDS 交接（use_memfd）
-  UF->>UF: ⑥ 对 guest 内存注册 uffd：MISSING + WP 双模式 → uffdReady
-  ORC->>FC: ⑦ resume vCPU（从 vmstate 记录的位置继续执行）
+  FC->>FC: ⑤ 建 guest 内存（MemfdBacking）→ 创建 userfaultfd 并 UFFDIO_REGISTER<br/>注册 guest 内存区间（MISSING+WP——绑定的正是 FC 自己的地址空间）
+  FC->>UF: ⑥ 经 UDS 交接：JSON 映射表 + uffd fd（+memfd，use_memfd）——SCM_RIGHTS
+  UF->>UF: ⑦ 起 serve 循环（读 fd 收事件）→ uffdReady
+  ORC->>FC: ⑧ resume vCPU（从 vmstate 记录的位置继续执行）
   par 后台并行：prefetcher
     UF->>ST: fetch 相：按热页清单拉页
     UF->>VM: copy 相：UFFDIO_COPY(+MODE_WP) 预装
@@ -99,16 +100,16 @@ sequenceDiagram
 | ② | 起 handler | 每 VM 一个专属实例（goroutine + 专属 UDS），住在 orchestrator 进程里 |
 | ③ | snapshot/load | `mem_backend.backend_type=Uffd`，只传 socket 路径 |
 | ④ | 搭骨架 | **整份快照里唯一"立即生效"的部分**：vCPU 寄存器、设备状态 |
-| ⑤ | memfd 交接 | guest 内存对象从 Firecracker 移交给 handler 共管 |
-| ⑥ | 注册 uffd | MISSING（缺页拦住）+ WP（写入拦住）——账本从这一刻开始记 |
-| ⑦ | resume vCPU | guest 从存档位置继续执行，感觉不到"自己刚被搬过家" |
-| ⑧ | prefetcher | 构建期 optimize 记录的热页清单，后台预装——把"大概率要缺的页"提前塞好 |
+| ⑤ | 创建并注册 uffd（**FC 侧**） | FC 建 guest 内存（MemfdBacking）→ `userfaultfd()` 创建对象 → `UFFDIO_REGISTER` 注册区间（MISSING+WP）。**注册必须发生在 FC 进程**——绑定的就是 FC 的地址空间；从这一刻起，这段内存的缺页不再由内核默认处理，而是排队在 uffd 对象上的事件 |
+| ⑥ | fd 交接 | 经 UDS 一次 `sendmsg`：JSON 映射表 + uffd fd（E2B 分支再加 memfd）——SCM_RIGHTS"过户" |
+| ⑦ | handler 就绪 | 起 serve 循环（**读 fd 收事件——不需要再注册任何东西**）→ uffdReady；FC 等到这个信号才 resume |
+| ⑧ | resume + prefetcher | guest 从存档位置继续执行；预取器按 optimize 热页清单后台预装 |
 
 三个"注意"标注：
 
 - **全程没有"整块内存拷贝"这个动作**——这就是百毫秒启动的秘密；
 - **resume 完成时 guest RAM 几乎是空的**：只有 prefetch 装进的热页和 guest 最初几条指令触碰的页；
-- **账本从第 ⑥ 步就开始记账**——增量信息从第一秒就在积累（但在内存里，不是文件）。
+- **事件从注册那一刻（第 ⑤ 步，FC 侧）就开始排队，账本从 handler 服务第一个缺页起记账**——增量信息从第一秒就在积累（但在内存里，不是文件）。
 
 （深度版对应：§7.2 创建时序、§6.2 页面状态机、§6.3 Prefetcher）
 

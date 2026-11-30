@@ -532,8 +532,9 @@ sequenceDiagram
   ORC->>FC: PATCH machine-config(acpi) → cpu-config → drives → network(TAP+限速) → entropy
   ORC->>UF: 起 handler（jail 内 UDS）
   ORC->>FC: snapshot/load{vmstate, mem_backend=Uffd, NetworkOverrides}
-  FC-->>UF: memfd 交接
-  UF->>UF: 注册 guest 内存 MISSING+WP；prefetcher 预热 optimize 热页
+  FC->>FC: 创建 userfaultfd 并注册 guest 内存（MISSING+WP，绑定 FC 地址空间）
+  FC-->>UF: 交接（JSON 映射表 + uffd fd [+ memfd]）
+  UF->>UF: 起 serve 循环（读 fd 收事件）；prefetcher 预热 optimize 热页
   FC-->>E: vCPU 恢复执行（跳过引导）
   ORC->>E: POST /init（env vars、token）
   E-->>ORC: 204
