@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="580" viewBox="0 0 940 580" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="aK" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker>
+    <marker id="aB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2563EB"/></marker>
+    <marker id="aG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#16a34a"/></marker>
+    <marker id="aR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#dc2626"/></marker>
+  </defs>
+
+  <text x="470" y="24" font-size="15" font-weight="800" fill="#0f172a" text-anchor="middle">userfaultfd 完整生命周期：从硬件缺页到用户态填页、恢复执行</text>
+
+  <!-- ===== producer band: faulting thread ===== -->
+  <rect x="10" y="40" width="420" height="440" rx="12" fill="#eff6ff" stroke="#bfdbfe" stroke-dasharray="4 3"/>
+  <text x="26" y="62" font-size="12.5" font-weight="800" fill="#075985">业务线程（触发缺页的一方）</text>
+
+  <!-- step 1: CPU access -->
+  <rect x="30" y="78" width="380" height="50" rx="10" fill="#fff" stroke="#93c5fd"/>
+  <text x="220" y="98" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">① 访问未映射的虚拟地址</text>
+  <text x="220" y="115" font-size="9.5" fill="#64748b" text-anchor="middle">CPU 执行 load/store → MMU 查 PTE → PTE 为空 → 硬件异常</text>
+
+  <!-- step 2: kernel -->
+  <rect x="30" y="140" width="380" height="80" rx="10" fill="#fff" stroke="#93c5fd"/>
+  <text x="220" y="160" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">② 内核缺页处理入口</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="220" y="177">do_page_fault → handle_mm_fault → do_anonymous_page</text>
+    <text x="220" y="191">发现 VMA 带 VM_UFFD_MISSING 标志 → 调 handle_userfault()</text>
+    <text x="220" y="205">这不是普通缺页！不能内核自己分配页填——要通知用户态</text>
+  </g>
+
+  <!-- step 3: construct msg + enqueue -->
+  <rect x="30" y="232" width="380" height="80" rx="10" fill="#fff" stroke="#93c5fd"/>
+  <text x="220" y="252" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">③ 构造缺页消息 + 挂入等待队列</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="220" y="269">在缺页线程的内核栈上构造 uffd_msg（地址+flags+原因）</text>
+    <text x="220" y="283">入 fault_pending_wqh 等待队列</text>
+    <text x="220" y="297">set_current_state(TASK_KILLABLE) → 释放页表锁/mmap 锁</text>
+  </g>
+
+  <!-- step 4: wake fd + sleep -->
+  <rect x="30" y="324" width="380" height="60" rx="10" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="220" y="346" font-size="11.5" font-weight="700" fill="#991b1b" text-anchor="middle">④ 唤醒 fd 的 poll + schedule() 睡眠</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="220" y="363">wake_up_poll(fd_wqh, EPOLLIN) → manager 的 poll 返回可读</text>
+    <text x="220" y="377">缺页线程睡着等，任务状态 KILLABLE（可被致命信号打断）</text>
+  </g>
+
+  <!-- step 7: wakeup -->
+  <rect x="30" y="396" width="380" height="70" rx="10" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="220" y="418" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">⑦ 被唤醒 → VM_FAULT_RETRY → 重跑缺页</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="220" y="435">wake_userfault → userfaultfd_wake_function 匹配地址范围 → 置 waken=true</text>
+    <text x="220" y="449">schedule() 返回 → handle_userfault 返回 VM_FAULT_RETRY</text>
+    <text x="220" y="463">do_page_fault 收到 RETRY → goto retry → 重新走完整缺页流程</text>
+  </g>
+
+  <!-- step 8: success -->
+  <rect x="30" y="478" width="380" height="40" rx="10" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="220" y="496" font-size="11.5" font-weight="800" fill="#16a34a" text-anchor="middle">⑧ 第二次 handle_mm_fault：PTE 已被填好 → 成功返回 → 用户指令继续</text>
+
+  <!-- ===== consumer band: manager thread ===== -->
+  <rect x="480" y="40" width="450" height="440" rx="12" fill="#fffbeb" stroke="#fde68a" stroke-dasharray="4 3"/>
+  <text x="496" y="62" font-size="12.5" font-weight="800" fill="#92400e">管理线程（handler，另一线程或另一进程）</text>
+
+  <!-- step 5: poll + read -->
+  <rect x="500" y="78" width="410" height="80" rx="10" fill="#fff" stroke="#fcd34d"/>
+  <text x="705" y="98" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">⑤ poll(uffd) 返回 POLLIN → read(uffd) 拿到消息</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="705" y="115">read 到 struct uffd_msg（32 字节：event=PAGEFAULT, addr, flags）</text>
+    <text x="705" y="129">read 同时把 uwq 从 pending_wqh refile 到 fault_wqh</text>
+    <text x="705" y="143">（标记"这条消息已读但还没解决"）</text>
+  </g>
+
+  <!-- step 6: resolve -->
+  <rect x="500" y="172" width="410" height="110" rx="10" fill="#fff" stroke="#fcd34d"/>
+  <text x="705" y="192" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">⑥ 用户态决定怎么填页 → ioctl 解决</text>
+  <g font-size="10" fill="#374151" text-anchor="middle">
+    <rect x="516" y="204" width="180" height="32" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="606" y="218" font-weight="700" fill="#075985">UFFDIO_COPY</text>
+    <text x="606" y="230" font-size="9" fill="#64748b">从 src 地址拷贝到 dst（填页+映射）</text>
+    <rect x="710" y="204" width="180" height="32" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="800" y="218" font-weight="700" fill="#075985">UFFDIO_ZEROPAGE</text>
+    <text x="800" y="230" font-size="9" fill="#64748b">映射全局零页（零成本填页）</text>
+    <rect x="516" y="242" width="180" height="32" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="606" y="256" font-weight="700" fill="#075985">UFFDIO_CONTINUE</text>
+    <text x="606" y="268" font-size="9" fill="#64748b">映射 page cache 中已有的页（MINOR 模式）</text>
+    <rect x="710" y="242" width="180" height="32" rx="7" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="800" y="256" font-weight="700" fill="#075985">UFFDIO_WRITEPROTECT</text>
+    <text x="800" y="268" font-size="9" fill="#64748b">解除写保护（WP 模式），让缺页线程继续</text>
+  </g>
+
+  <!-- step 6b: kernel side of COPY -->
+  <rect x="500" y="298" width="410" height="60" rx="10" fill="#fff" stroke="#fcd34d"/>
+  <text x="705" y="318" font-size="11.5" font-weight="700" fill="#1f2937" text-anchor="middle">⑥b 内核替 manager 填 PTE（mfill_atomic）</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="705" y="335">分配 folio → copy_from_user 页内容 → set_pte_at 装入 PTE</text>
+    <text x="705" y="349">PTE 已安装 → 内核可以放心唤醒缺页线程了</text>
+  </g>
+
+  <!-- step 6c: wake -->
+  <rect x="500" y="372" width="410" height="48" rx="10" fill="#f0fdf4" stroke="#86efac"/>
+  <text x="705" y="392" font-size="11.5" font-weight="700" fill="#166534" text-anchor="middle">⑥c wake_userfault：唤醒等待该地址范围的缺页线程</text>
+  <g font-size="9.5" fill="#64748b" text-anchor="middle">
+    <text x="705" y="408">smp_mb()（保证页表先写完再查 waitqueue）→ 按地址范围匹配 → wake_up_state</text>
+  </g>
+
+  <!-- fd bridge -->
+  <rect x="500" y="434" width="410" height="40" rx="10" fill="#f5f3ff" stroke="#ddd6fe"/>
+  <text x="705" y="452" font-size="11" font-weight="800" fill="#5b21b6" text-anchor="middle">uffd fd = 唯一通信界面</text>
+  <text x="705" y="466" font-size="9.5" fill="#64748b" text-anchor="middle">poll 可读（缺页到达）· read 拿消息 · ioctl 解决 · close 释放</text>
+
+  <!-- arrows -->
+  <line x1="220" y1="128" x2="220" y2="140" stroke="#475569" stroke-width="1.5" marker-end="url(#aK)"/>
+  <line x1="220" y1="220" x2="220" y2="232" stroke="#475569" stroke-width="1.5" marker-end="url(#aK)"/>
+  <line x1="220" y1="312" x2="220" y2="324" stroke="#475569" stroke-width="1.5" marker-end="url(#aK)"/>
+  <line x1="220" y1="384" x2="220" y2="396" stroke="#475569" stroke-width="1.5" marker-end="url(#aK)"/>
+  <line x1="220" y1="466" x2="220" y2="478" stroke="#16a34a" stroke-width="1.5" marker-end="url(#aG)"/>
+
+  <!-- cross-band arrows -->
+  <path d="M390 354 C440 354 460 120 496 118" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#aB)"/>
+  <text x="445" y="240" font-size="9" fill="#2563EB" text-anchor="middle" font-weight="700">⑤ poll 通知</text>
+  <path d="M496 328 C460 328 440 410 410 410" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#aG)"/>
+  <text x="450" y="375" font-size="9" fill="#16a34a" text-anchor="middle" font-weight="700">⑥c 唤醒</text>
+
+  <!-- key insight -->
+  <rect x="10" y="500" width="920" height="60" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="470" y="522" font-size="11" font-weight="700" fill="#1f2937" text-anchor="middle">核心设计：内核只做"检测缺页 + 挂起线程 + 投递消息 + 验证安装"，用户态决定"这页从哪来 + 什么时候填"——本质是把 do_fault 的后半程外包</text>
+  <text x="470" y="540" font-size="10" fill="#64748b" text-anchor="middle">防丢唤醒：先入队→后查页表（如果另一线程已 COPY 完则不睡）；唤醒侧 smp_mb() 先写页表再查 waitqueue。允许 spurious wake（醒来重试），不允许丢唤醒</text>
+
+  <!-- evidence -->
+  <text x="470" y="572" font-size="9" fill="#94a3b8" text-anchor="middle">证据：mm/userfaultfd.c:2781-2958（handle_userfault 全流程）· arch/arm64/mm/fault.c:776-779（VM_FAULT_RETRY 重跑）· mm/userfaultfd.c:329-400（PTE 安装）</text>
+</svg>

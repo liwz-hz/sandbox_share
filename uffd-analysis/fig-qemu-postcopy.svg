@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="420" viewBox="0 0 940 420" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="aK" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker>
+    <marker id="aB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2563EB"/></marker>
+  </defs>
+
+  <text x="470" y="24" font-size="15" font-weight="800" fill="#0f172a" text-anchor="middle">QEMU 实时迁移（postcopy 模式）：userfaultfd 最典型的业务应用</text>
+
+  <!-- source node -->
+  <rect x="10" y="50" width="280" height="310" rx="12" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="150" y="74" font-size="12" font-weight="800" fill="#075985" text-anchor="middle">源节点（迁移源）</text>
+  <g font-size="10" fill="#374151">
+    <rect x="26" y="88" width="248" height="44" rx="8" fill="#fff" stroke="#93c5fd"/>
+    <text x="150" y="106" text-anchor="middle" font-weight="700">虚拟机 guest 内存全部在此</text>
+    <text x="150" y="122" text-anchor="middle" fill="#64748b">QEMU 维护完整的内存映射</text>
+
+    <rect x="26" y="142" width="248" height="56" rx="8" fill="#fff" stroke="#93c5fd"/>
+    <text x="150" y="160" text-anchor="middle" font-weight="700">迁移启动后：</text>
+    <text x="150" y="176" text-anchor="middle" fill="#64748b">CPU 状态先传到目标端（guest 在目标端恢复运行）</text>
+    <text x="150" y="190" text-anchor="middle" fill="#64748b">内存页暂时不传——等目标端"要了再给"</text>
+
+    <rect x="26" y="208" width="248" height="66" rx="8" fill="#fff" stroke="#93c5fd"/>
+    <text x="150" y="228" text-anchor="middle" font-weight="700">按需传输（"拉"模型）：</text>
+    <text x="150" y="244" text-anchor="middle" fill="#64748b">目标端收到缺页请求 → 网络发到源端</text>
+    <text x="150" y="258" text-anchor="middle" fill="#64748b">源端按地址找到该页 → 发回</text>
+    <text x="150" y="272" text-anchor="middle" fill="#64748b">传输量 = 实际被访问的页，非全部内存</text>
+
+    <rect x="26" y="284" width="248" height="56" rx="8" fill="#fff" stroke="#93c5fd"/>
+    <text x="150" y="302" text-anchor="middle" font-weight="700">同时后台批量传页：</text>
+    <text x="150" y="318" text-anchor="middle" fill="#64748b">迁移线程按顺序把剩余页推到目标端</text>
+    <text x="150" y="332" text-anchor="middle" fill="#64748b">（与缺页响应并行，避免缺页风暴）</text>
+  </g>
+
+  <!-- target node -->
+  <rect x="320" y="50" width="280" height="310" rx="12" fill="#fffbeb" stroke="#fde68a"/>
+  <text x="460" y="74" font-size="12" font-weight="800" fill="#92400e" text-anchor="middle">目标节点（迁移目标）</text>
+  <g font-size="10" fill="#374151">
+    <rect x="336" y="88" width="248" height="44" rx="8" fill="#fff" stroke="#fcd34d"/>
+    <text x="460" y="106" text-anchor="middle" font-weight="700">QEMU 用 mmap 分配 guest 内存空间</text>
+    <text x="460" y="122" text-anchor="middle" fill="#64748b">但绝大多数页未填——PTE 为空</text>
+
+    <rect x="336" y="142" width="248" height="56" rx="8" fill="#fff" stroke="#fcd34d"/>
+    <text x="460" y="160" text-anchor="middle" font-weight="700">用 userfaultfd 注册全部 guest 内存：</text>
+    <text x="460" y="176" text-anchor="middle" fill="#64748b">userfaultfd(UFFD_USER_MODE_ONLY) 创建 fd</text>
+    <text x="460" y="190" text-anchor="middle" fill="#64748b">UFFDIO_API 协商 → UFFDIO_REGISTER(MISSING)</text>
+
+    <rect x="336" y="208" width="248" height="86" rx="8" fill="#fef2f2" stroke="#fca5a5"/>
+    <text x="460" y="228" text-anchor="middle" font-weight="700" fill="#991b1b">vCPU 恢复运行后第一次访存：</text>
+    <text x="460" y="246" text-anchor="middle" fill="#64748b">缺页！内核不分配物理页——挂起 vCPU 线程</text>
+    <text x="460" y="260" text-anchor="middle" fill="#64748b">fd 变可读 → QEMU migration 线程 read 消息</text>
+    <text x="460" y="274" text-anchor="middle" fill="#64748b">→ 从源端拉该页 → UFFDIO_COPY 填入</text>
+    <text x="460" y="288" text-anchor="middle" fill="#64748b">→ vCPU 醒来重跑缺页 → 成功继续执行</text>
+
+    <rect x="336" y="306" width="248" height="44" rx="8" fill="#f0fdf4" stroke="#86efac"/>
+    <text x="460" y="324" text-anchor="middle" font-weight="700" fill="#16a34a">结果：停机时间 ≈ 0</text>
+    <text x="460" y="340" text-anchor="middle" fill="#64748b">guest 无感知；只在缺页时有网络延迟</text>
+  </g>
+
+  <!-- right panel: why uffd -->
+  <rect x="620" y="50" width="310" height="310" rx="12" fill="#f0fdf4" stroke="#bbf7d0"/>
+  <text x="775" y="74" font-size="12" font-weight="800" fill="#166534" text-anchor="middle">为什么必须用 userfaultfd？</text>
+  <g font-size="10.5" fill="#374151">
+    <rect x="636" y="88" width="278" height="72" rx="8" fill="#fff" stroke="#86efac"/>
+    <text x="775" y="108" text-anchor="middle" font-weight="700">没有 uffd 时的传统方案（precopy）：</text>
+    <text x="775" y="124" text-anchor="middle" fill="#64748b">① 先把全部内存从源端拷到目标端（可能几 GB~TB）</text>
+    <text x="775" y="138" text-anchor="middle" fill="#64748b">② 拷贝期间 guest 在源端继续跑 → 内存持续变</text>
+    <text x="775" y="152" text-anchor="middle" fill="#64748b">③ 反复迭代直到差异收敛 → 停机时间不可控</text>
+
+    <rect x="636" y="170" width="278" height="60" rx="8" fill="#fff" stroke="#86efac"/>
+    <text x="775" y="190" text-anchor="middle" font-weight="700">有 uffd 时的 postcopy：</text>
+    <text x="775" y="206" text-anchor="middle" fill="#64748b">① 只传 CPU 状态 → guest 立即在目标端恢复运行</text>
+    <text x="775" y="220" text-anchor="middle" fill="#64748b">② 内存按需拉取 + 后台批量推送（并行）</text>
+
+    <rect x="636" y="240" width="278" height="100" rx="8" fill="#fff" stroke="#86efac"/>
+    <text x="775" y="260" text-anchor="middle" font-weight="700">uffd 的优势：</text>
+    <text x="775" y="276" text-anchor="middle" fill="#374151">· 停机时间从秒级降到毫秒级（只有 CPU 状态切换）</text>
+    <text x="775" y="290" text-anchor="middle" fill="#374151">· 网络传输量 = 实际使用的页（冷页永不被传）</text>
+    <text x="775" y="304" text-anchor="middle" fill="#374151">· 无需修改一行 KVM 内核代码——纯用户态实现</text>
+    <text x="775" y="318" text-anchor="middle" fill="#374151">· 缺页粒度精确到 4KB/2MB huge page</text>
+    <text x="775" y="332" text-anchor="middle" fill="#374151">· QEMU 用 -EEXIST 处理并发缺页，-EAGAIN 处理竞态</text>
+  </g>
+
+  <!-- arrows between source and target -->
+  <path d="M290 240 C310 240 310 240 316 240" fill="none" stroke="#2563EB" stroke-width="1.8" marker-end="url(#aB)"/>
+  <text x="305" y="230" font-size="9" fill="#2563EB" font-weight="700">按需拉页</text>
+  <path d="M316 320 C300 320 310 320 290 320" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#aK)"/>
+  <text x="305" y="340" font-size="9" fill="#64748b">后台推送</text>
+
+  <text x="470" y="390" font-size="10" fill="#94a3b8" text-anchor="middle">QEMU 源码：migration/postcopy-ram.c · userfaultfd 相关测试见 Documentation/admin-guide/mm/userfaultfd.rst:560-618</text>
+  <text x="470" y="408" font-size="10" fill="#94a3b8" text-anchor="middle">关键内核路径：handle_userfault → schedule → manager UFFDIO_COPY → mfill_atomic_install_pte → wake → VM_FAULT_RETRY → 重跑缺页成功</text>
+</svg>
