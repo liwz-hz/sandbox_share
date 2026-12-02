@@ -13,6 +13,7 @@
 | [e2b-mini-verification-lab.md](e2b-mini-verification-lab.md) | **动手实验**：不用装 E2B，用几条 curl + Firecracker 原生快照/UFFD 能力亲手验证全流程（内网友好） |
 | [e2b-uffd-code-reading-map.md](e2b-uffd-code-reading-map.md) | **代码走读地图**：10 站走读路线（官方示例 → E2B uffd 包 → block 栈 → Firecracker Rust 侧），函数名全部经源码验证 |
 | [firecracker-snapshot-uffd-demo-guide.md](firecracker-snapshot-uffd-demo-guide.md) | **官方资产盘点**：Firecracker 仓库自带的示例/集成测试如何覆盖"快照+uffd"完整场景（test_uffd.py 全链路、23 个快照用例、性能基准），及官方能力与 E2B 生产层的分界线 |
+| [uffd-analysis/](uffd-analysis/uffd-analysis.md) | **内核侧调研（连载中）**：基于 Linux 7.4-rc2 源码的 userfaultfd 一手分析——"内核负责检测与暂停、用户态负责策略与填充"的设计哲学、UAPI/数据结构/注册与缺页路径。与本系列"消费端视角"（FC/E2B）互补的"实现端视角"；章节持续填充中，后续同步更新 |
 
 ## 核心结论速览
 
