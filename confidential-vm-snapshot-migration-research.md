@@ -205,14 +205,15 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **逻辑层成立**——这就是 Firecracker 的"只读 base + COW overlay"搬到 Realm 内存；先例是 SGX 的 shared enclave（TEEMATE：多个 enclave 共享同一份只读状态）。但按原描述实现，会撞上三处硬约束：
 
-1. **"共享物理页"需要硬件/规范新增"共享 granule 状态"**
-   - CCA 的机密内存按 granule 绑定到单个 Realm（单密钥）；Realm 无法映射别的 Realm 的 granule，也无法映射 NonSecure 页（GPC 会 fault）。
-   - 跨 Realm 共享同一物理页，需要新增"模板共享 granule"状态（只读、模板级密钥）；或让共享页不加密（公共内容可接受，但仍需 granule 状态允许 Realm 映射）。
-   - **没有硬件支持时只能做 copy-on-read**（每个 Realm 首读时复制一份），拿不到"一份热页 N 个 Realm 共享"的收益。
+1. **"共享物理页"要分两种内存看（修正：NS 内存确实可共享映射）**
+   - **Realm 私有的加密 granule**：按 granule 绑定单 Realm、单密钥，Realm 无法映射别的 Realm 的 granule → 跨 Realm 共享**不可能**（除非新增"共享 granule"状态）。
+   - **NS（未加密）内存**：CCA 内建 Realm 与 NS 世界的共享内存映射（virtio 的 shared memory 就是这么工作的）；Realm 通过 stage-2 的 NS 映射访问 NS 页。因此"**公共基础镜像放 NS 内存 + 多 Realm 只读映射**"在映射层面**可行，不需要新 granule 状态**。
+   - **但 NS 页是 host 可写的**：只读只是"对 Realm 只读"，host 拥有 NS 内存、随时能改。Realm 不能把 host 可改的页当作"可信基础镜像"（内核/代码可被偷换，TOCTOU）。要可信，必须：逐页校验（attested manifest/Merkle）+ **立即 COW 到私有加密页** + 对私有副本再校验，然后只用私有副本。
+   - 结果：**省的是"未触碰页"，不是"可信页常驻共享"**；要做到后者，需要硬件级"模板只读 granule（host 不可写）"——那才是真正需要新增的 granule 状态。
 
-2. **"缺页交给 host 管理"会破坏完整性模型**
-   - CCA 中 Realm 的 stage-2/RTT 由 **RMM** 管理；host 若直接决定"映射哪一页"，就能把旧页/错误页塞给 Realm（回滚/篡改）。
-   - 正确分层：**RMM 处理缺页并校验**（用已 attest 的清单哈希/Merkle 树验证 host 提供的页），**host 只做搬运工**——与 TDX 迁移的"VMM 搬密文、模块校验"同构。
+2. **"缺页交给 host"的准确路径与完整性边界**
+   - CCA 中 stage-2 缺页先进入 **RMM**；RMM 把"该 IPA 需要 backing"的退出交给 host，host 再通过 RMI 创建/映射页（分配 granule、`RMI_DATA_CREATE` 从 NS 页拷贝内容、设置 S2AP 权限），由 **RMM 修改 RTT**——host **不能直接编辑页表**。
+   - 所以"trap 到 host、重新 delegate 私有页、覆盖页表项"的方向是对的，但"覆盖页表项"必须经 RMI 由 RMM 完成；host 决定 backing 是 CCA 信任模型允许的（host 不可信但控制内存），**完整性不能依赖 host**：必须 RMM 或 guest 校验每页内容（attested 清单哈希），否则 host 可以塞错误页。
 
 3. **"快照"的另一半缺失：vCPU/设备状态**
    - CCA 1.0 没有 Realm vCPU 状态导出/导入 ABI。该方案实际是"从共享镜像**冷启动** + 按需分页"，不是"从内存快照**恢复执行**"。
