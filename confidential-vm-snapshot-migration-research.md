@@ -15,7 +15,7 @@
    - **AMD SEV-SNP**：通过 **Migration Agent（MA）** 完成导出/导入，MA 本身是一个被绑定的 SNP VM，负责迁移密钥与策略；支持 guest-assisted migration 提升吞吐（✅ 规范片段核对）。
    - **ARM CCA**：**未见公开的 Realm 迁移实现**；TF-RMM 仓库中无迁移相关代码/文档（✅ 本次核对）。
 3. 机密容器生态（CNCF CoCo / Kata）**没有 snapshot/restore 功能**（✅ 官方文档核对）；学术上（TEEMATE、Fasco、NACRE、Reducio、Ditto 等）在解决"启动延迟/内存开销/弹性"，方向是"更轻的机密容器"，**不是快照超分**。
-4. 结论：机密 VM 上的"快照"只能做**单实例的一次性暂停/恢复（迁移式 checkpoint）**，**不能做 E2B 式的"一份快照扇出 N 个实例 + 页共享超分"**——后者在机密模型下等价于"克隆"，被 TDX 明确禁止，且在加密内存上无法实现页级去重/COW。
+4. 结论：机密 VM 上的"快照"只能做**单实例的一次性暂停/恢复（迁移式 checkpoint）**，**不能做 E2B 式的"一份快照扇出 N 个实例 + 页共享超分"**——后者在机密模型下等价于"克隆"，被 TDX 明确禁止。⚠️ **CCA 需要单独澄清（重要修正）**：基线 RME 的 Realm PAS 使用**全局加密上下文**（MEC 是可选特性），隔离由 **GPT/GPC + RMM 的 RTT** 强制；因此"**多 Realm 只读共享同一枚 Realm-state 模板 granule + 写时 COW**"在架构上**可行**（需 RMM 扩展"共享 granule"簿记），且 host 无法写 Realm granule（完整性天然成立）；限制在于：MEC 平台需"共享加密上下文"扩展，而"快照恢复（vCPU/设备状态导出导入）"在 CCA 1.0 仍无 ABI。
 
 ---
 
@@ -205,15 +205,17 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **逻辑层成立**——这就是 Firecracker 的"只读 base + COW overlay"搬到 Realm 内存；先例是 SGX 的 shared enclave（TEEMATE：多个 enclave 共享同一份只读状态）。但按原描述实现，会撞上三处硬约束：
 
-1. **"共享物理页"要分两种内存看（修正：NS 内存确实可共享映射）**
-   - **Realm 私有的加密 granule**：按 granule 绑定单 Realm、单密钥，Realm 无法映射别的 Realm 的 granule → 跨 Realm 共享**不可能**（除非新增"共享 granule"状态）。
-   - **NS（未加密）内存**：CCA 内建 Realm 与 NS 世界的共享内存映射（virtio 的 shared memory 就是这么工作的）；Realm 通过 stage-2 的 NS 映射访问 NS 页。因此"**公共基础镜像放 NS 内存 + 多 Realm 只读映射**"在映射层面**可行，不需要新 granule 状态**。
-   - **但 NS 页是 host 可写的**：只读只是"对 Realm 只读"，host 拥有 NS 内存、随时能改。Realm 不能把 host 可改的页当作"可信基础镜像"（内核/代码可被偷换，TOCTOU）。要可信，必须：逐页校验（attested manifest/Merkle）+ **立即 COW 到私有加密页** + 对私有副本再校验，然后只用私有副本。
-   - 结果：**省的是"未触碰页"，不是"可信页常驻共享"**；要做到后者，需要硬件级"模板只读 granule（host 不可写）"——那才是真正需要新增的 granule 状态。
+1. **共享的载体要选对：Realm-state 模板 granule（基线 RME 可行），而不是 NS 页**
+   - **关键修正（RME 加密语义）**：基线 RME 中 **Realm PAS 使用一个全局加密上下文**——"The encryption key or tweak, or encryption context, used with each of these PASes is **global within that PAS**... for the Realm PAS, all Realm memory uses the same encryption context."；**MEC（per-Realm 加密上下文）是可选特性**，官方定位是"additional defense in depth to the isolation already provided in RME"（✅ Arm RME 资料核对）。**隔离由 GPT/GPC 强制执行**（检查失败 → Granule Protection Fault）。
+   - 推论：在**非 MEC** 的 RME 系统上，跨 Realm 共享同一枚 **Realm-state granule** 在加密层**没有障碍**——隔离完全由 GPT/GPC + RMM 的 RTT 所有权保证（host 不能访问 Realm granule）。
+   - 因此：把模板页放进 **Realm-state granule**，由 RMM 把它**只读**映射进多个 Realm 的 stage-2 → 多 Realm 读共享；**host 无法写**（GPC 拒绝 NS 访问）→ **完整性天然成立**（没有 NS 方案的 TOCTOU 问题）。
+   - 前提：RMM 的所有权簿记目前假定 granule 1:1 属于一个 Realm，需要扩展"共享 granule"的簿记与 RMI 能力（"RMM 里做好管理和标记"——正是要做的改动）。
+   - **MEC 平台**：per-Realm MECID 会让共享页无法被其他 Realm 解密 → 需要"共享加密上下文"扩展，或该功能仅在 MEC 关闭时可用（⚠️ 需核实 MECID 是否可按 granule 指定共享上下文）。
 
 2. **"缺页交给 host"的准确路径与完整性边界**
    - CCA 中 stage-2 缺页先进入 **RMM**；RMM 把"该 IPA 需要 backing"的退出交给 host，host 再通过 RMI 创建/映射页（分配 granule、`RMI_DATA_CREATE` 从 NS 页拷贝内容、设置 S2AP 权限），由 **RMM 修改 RTT**——host **不能直接编辑页表**。
-   - 所以"trap 到 host、重新 delegate 私有页、覆盖页表项"的方向是对的，但"覆盖页表项"必须经 RMI 由 RMM 完成；host 决定 backing 是 CCA 信任模型允许的（host 不可信但控制内存），**完整性不能依赖 host**：必须 RMM 或 guest 校验每页内容（attested 清单哈希），否则 host 可以塞错误页。
+   - 对共享只读映射的**写故障**：RMM 需要给该 Realm 分配一枚私有 granule 并**保留原页内容（COW）**。注意：**host 读不到 Realm 内存**（GPC），所以内容拷贝不能由 host 完成——要么由 **RMM** 拷贝（基线 RME 下 RMM 可访问 Realm PAS），要么由 **guest** 参与（stage-1 只读 + guest 侧 COW；MEC 下 RMM 有自己的 MECID，也读不到 Realm 页，只能 guest 拷贝）。
+   - 结论：方向对，但"trap 到 host → delegate 私有页 → 覆盖页表项"的实现要拆成"RMM 决策/拷贝 + host 分配 backing + RMM 改 RTT"。
 
 3. **"快照"的另一半缺失：vCPU/设备状态**
    - CCA 1.0 没有 Realm vCPU 状态导出/导入 ABI。该方案实际是"从共享镜像**冷启动** + 按需分页"，不是"从内存快照**恢复执行**"。
@@ -222,12 +224,12 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 **若做研究原型，正确架构应是**：
 
 ```
-[模板镜像 + 测量清单(Merkle)]  ← 托管在 host（公共、可验证）
+[模板镜像 + 测量清单(Merkle)]  ← 模板页放入 Realm-state granule（host 不可写）
         │
-① 新 Realm：只读段 → **stage-2 NS 映射**（公共明文页，可多 Realm 只读共享）
+① 新 Realm：RMM 把模板 granule **只读**映射进多个 Realm 的 stage-2（共享）
         │  可写段 → RIPAS_EMPTY，缺页
-② 缺页：RMM 退出 → host 取页（NS 页）→ RMM/guest 校验哈希 → 映射
-③ 写：stage-2 写故障 → RMM 退出 → host 经 RMI 分配私有 granule（Realm 密钥）→ DATA_CREATE 拷贝 → RMM 重映射（COW）
+② 缺页：RMM 退出 → host 分配 backing → RMM 映射
+③ 写：stage-2 写故障 → RMM/guest 保留原内容（COW）→ 分配私有 granule（Realm 密钥）→ 重映射
 ④ 引导完成：vCPU 状态来自正常启动（或未来 ABI 导入）
 ```
 
@@ -235,7 +237,7 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **安全提醒**：共享只读页引入跨 Realm 侧信道（Flush+Reload、执行路径推断）——公共代码场景可接受但需评估；每实例状态（熵/ID/密钥派生）必须 COW 或由 guest 重新生成；模板版本/测量必须绑定进 attestation。
 
-**结论（修正版）**：该方案在 CCA 上是**可实现的研究原型**——"NS 公共基础镜像 + 多 Realm 只读共享映射 + 首次访问校验并 COW 到私有加密页 + host 经 RMI 参与"路径成立。它拿到的是"**未触碰页省内存 + 基础镜像源页在 host 缓存中共享 + 惰性启动**"；但拿不到"**可信页常驻共享**"（NS 页 host 可写，可信内容必须校验后私有化；要常驻共享需硬件级"模板只读 granule，host 不可写"），也拿不到"**内存快照恢复**"（CCA 1.0 无 vCPU/设备状态导入 ABI）。⚠️ 另需核实：RMI 对 NS 映射的适用范围（是否允许任意 IPA、是否允许取指）——若 NS 页不可执行，代码页必须私有化，共享只剩数据页收益。
+**结论（最终修正版）**：你的方案**在基线 RME（MEC 关闭）上是可行的**——"Realm-state 模板 granule（host 不可写）+ 多 Realm 只读共享映射 + 写时 COW 到私有 granule"在架构上成立，且完整性天然优于 NS 页方案。需要补齐的是：① RMM 的"共享 granule"簿记与 RMI 能力（主要工程量）；② COW 的内容拷贝路径（基线由 RMM 拷贝；MEC 下只能 guest 参与）；③ MEC 平台的"共享加密上下文"扩展；④ **快照恢复**仍缺 vCPU/设备状态导出/导入 ABI（CCA 1.0）——这决定它是"共享模板的惰性启动"还是"内存快照恢复"。
 
 ---
 
@@ -246,7 +248,7 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 | 整机迁移（搬走） | ✅ TDX 1.5 | ✅ MA 机制 | ❌ 未见实现 | 单实例、源/目的二选一 |
 | 暂停/恢复（同一实例） | ✅（迁移协议的暂停阶段） | ✅（MA 协议） | ❌ | 等价于"慢速迁移到本地存储/再恢复" |
 | **多次恢复（快照扇出）** | ❌ 禁止（non-clonability） | ⚠️ 迁移语义，非克隆 | ❌ | 与安全模型冲突 |
-| 页级去重/共享 | ❌（加密页） | ❌（加密页） | ⚠️ 可多 Realm 只读共享 NS 明文页（仅公共内容） | 加密内容不可比；NS 页 host 可写，可信内容需校验+私有化 |
+| 页级去重/共享 | ❌（加密页） | ❌（加密页） | ⚠️ 基线 RME 可共享 **Realm-state 只读 granule**（需 RMM 扩展）；MEC 平台需共享加密上下文 | 基线 Realm PAS 用全局加密上下文；MEC 为可选 per-Realm 加密 |
 | balloon 回收（超分） | ✅（guest 配合） | ✅ | ⚠️ 取决于 guest 支持 | 唯一可用的密度杠杆 |
 | 加密 swap/分层 | ✅（宿主换出不透明页） | ✅ | ⚠️ | 需 host 侧存储加密与完整性 |
 | warm pool（预启动独立实例） | ✅ | ✅ | ⚠️ | 每实例独立密钥，不能是"克隆" |
@@ -291,6 +293,7 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 | TF-RMM（Arm CCA RMM 参考实现） | 仓库内无 migration 代码/文档（Realm 迁移未实现） | https://github.com/TF-RMM/tf-rmm |
 | CNCF Confidential Containers 文档 | 功能清单含 attestation/secret，**无 snapshot/restore/checkpoint** | https://confidentialcontainers.org/docs/ |
 | PandaStack《Memory Overcommit & Page Sharing in MicroVMs》（2026-07-05） | COW 页共享、balloon、overcommit 记账、confidential mode 开销、EC2 实测 | https://www.pandastack.ai/blog/overcommit-microvm-density/ |
+| Arm RME / MEC 架构资料（Arm ARM DDI 0487 · FEAT_MEC） | MEC 是**可选** RME 特性（"additional defense in depth"）；基线 Realm PAS 使用**全局加密上下文**；隔离由 GPT/GPC 强制（GPF） | https://developer.arm.com/documentation/ddi0487/latest （⚠️ 具体章节 URL 待补） |
 | Firecracker 安全公告 GHSA-48ww-rqpp-2mgm | File 内存后端 + balloon/virtio-mem 的快照恢复缺陷（影响 v0.23.0–v1.16.1；Uffd 后端不受影响；v1.16.2/v1.17.0 修复） | https://github.com/firecracker-microvm/firecracker/security/advisories/GHSA-48ww-rqpp-2mgm |
 
 ### 8.2 论文（arXiv，✅ 摘要核对）
