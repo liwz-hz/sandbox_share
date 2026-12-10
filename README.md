@@ -14,6 +14,7 @@
 | [e2b-uffd-code-reading-map.md](e2b-uffd-code-reading-map.md) | **代码走读地图**：10 站走读路线（官方示例 → E2B uffd 包 → block 栈 → Firecracker Rust 侧），函数名全部经源码验证 |
 | [firecracker-snapshot-uffd-demo-guide.md](firecracker-snapshot-uffd-demo-guide.md) | **官方资产盘点**：Firecracker 仓库自带的示例/集成测试如何覆盖"快照+uffd"完整场景（test_uffd.py 全链路、23 个快照用例、性能基准），及官方能力与 E2B 生产层的分界线 |
 | [uffd-analysis/](uffd-analysis/uffd-analysis.md) | **内核侧调研（连载中）**：基于 Linux 7.4-rc2 源码的 userfaultfd 一手分析——"内核负责检测与暂停、用户态负责策略与填充"的设计哲学、UAPI/数据结构/注册与缺页路径。与本系列"消费端视角"（FC/E2B）互补的"实现端视角"；章节持续填充中，后续同步更新 |
+| [confidential-vm-snapshot-migration-research.md](confidential-vm-snapshot-migration-research.md) | **机密 VM 专题**：TDX/SEV-SNP/CCA 的机密沙箱现状、为什么"基于快照的内存超分"在机密模型下结构性不可行（加密不可见/禁止克隆/信任反转）、TDX 1.5/SEV-SNP/CCA 的迁移与检查点恢复成熟度、限制约束与对 agent 沙箱的启示（含来源与核实状态标注） |
 
 ## 核心结论速览
 
