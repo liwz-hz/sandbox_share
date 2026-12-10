@@ -250,6 +250,25 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **结论（最终修正版）**：你的方案**在基线 RME（MEC 关闭）上是可行的**——"Realm-state 模板 granule（host 不可写）+ 多 Realm 只读共享映射 + 写时 COW 到私有 granule"在架构上成立，且完整性天然优于 NS 页方案。**快照/恢复也可以自建**（guest-assisted export / REC_ENTER GPR / 自定义 RMM 补丁；demo 已证明可行），关键在"状态覆盖度"与"安全语义（克隆/重放）"。需要补齐的是：① RMM 的"共享 granule"簿记与 RMI 能力（主要工程量）；② 对"host 无明文"的 runtime 页，COW 拷贝需要 guest/RMM 参与；③ MEC 平台的"共享加密上下文"扩展；④ 若要与 TDX 1.5 对等，需要定义标准的导出/导入语义（当前 CCA 1.0 无）。
 
+### 4.5 实践案例：真机 + TF-RMM 扩展（用户 demo）
+
+用户实践（信息待补充）：**真实 CCA 硬件**；基于 **TF-RMM** 参考实现；**新增了几个 SMC（RMM↔EL3/ATF 接口）**；实现了 Realm 内存快照/恢复——"没有标准导入导出 ABI"但可以自建。
+
+**这印证了本文的架构判断**：
+
+- CCA 的隔离 = 内存 delegate（NS→RMM）+ RMM 调 ATF 划分世界（GPT）+ 硬件 GPC 检查；**策略与状态机全在软件（RMM/ATF）**。
+- 与 TDX 1.5 的 `TDH.EXPORT.*/IMPORT.*` 对应，CCA 侧可以在 RMM 中做同等能力（导出/导入 REC 状态与内存、共享 granule、COW）。
+
+**"只要 RMM 能实现"的三个边界**：
+
+1. **硬件固定的语义**：PAS 访问矩阵、granule 状态机、MECID 语义——RMM 只能选择状态/映射，不能改变检查规则（host 永远不能访问 Realm granule；一页不能同时属于两个 MEC 上下文）。
+2. **MEC**：若平台启用 MEC，RMM 有自己的 MECID，读不到 Realm 页；非 MEC（全局 Realm PAS 上下文）下无此限制。
+3. **RMM 之外的状态**：GIC/virtio 设备状态、部分系统寄存器（REC 布局由实现定义）——完整快照需覆盖它们（guest 协作或 RMM/ATF 扩展）。
+
+**实践含义**：CCA 上"机密沙箱 + 快照 + 共享模板"不是"不能做"，而是"**标准件没有，需要自己补 RMM/ATF**"；代价是非标准 SMC 的可移植性与安全评审（新增 SMC 必须保持隔离/测量/重放不变量）。
+
+⚠️ 待补充的 demo 细节（用于完善本节）：硬件型号/ATF 版本；新增 SMC 列表；快照覆盖的状态（RAM/GPR/系统寄存器/GIC/设备）；MEC 是否开启；多次恢复的 attestation/重放策略。
+
 ---
 
 ## 5. 机密 VM 能实现什么样的"快照/恢复"（能力边界）
