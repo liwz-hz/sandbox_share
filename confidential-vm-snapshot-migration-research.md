@@ -199,6 +199,41 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **结论**：RMM 页缓存能让 CCA 获得"惰性快照加载"，但**拿不到"页共享超分"**——后者要么等硬件/规范引入"共享只读 granule + 共享密钥"（研究级，非 CCA 1.0），要么接受"copy-on-demand"的物理内存成本。
 
+### 4.4 更进一步：host 管理"公共基础镜像 + 共享读 + COW"方案推演
+
+**设想**：host 保存一份公共基础镜像（不加密、可独立验证），Realm 启动基于它；缺页交给 host 管理；读页共享填入共享内存页；写时 COW 分配私有页并建页表。
+
+**逻辑层成立**——这就是 Firecracker 的"只读 base + COW overlay"搬到 Realm 内存；先例是 SGX 的 shared enclave（TEEMATE：多个 enclave 共享同一份只读状态）。但按原描述实现，会撞上三处硬约束：
+
+1. **"共享物理页"需要硬件/规范新增"共享 granule 状态"**
+   - CCA 的机密内存按 granule 绑定到单个 Realm（单密钥）；Realm 无法映射别的 Realm 的 granule，也无法映射 NonSecure 页（GPC 会 fault）。
+   - 跨 Realm 共享同一物理页，需要新增"模板共享 granule"状态（只读、模板级密钥）；或让共享页不加密（公共内容可接受，但仍需 granule 状态允许 Realm 映射）。
+   - **没有硬件支持时只能做 copy-on-read**（每个 Realm 首读时复制一份），拿不到"一份热页 N 个 Realm 共享"的收益。
+
+2. **"缺页交给 host 管理"会破坏完整性模型**
+   - CCA 中 Realm 的 stage-2/RTT 由 **RMM** 管理；host 若直接决定"映射哪一页"，就能把旧页/错误页塞给 Realm（回滚/篡改）。
+   - 正确分层：**RMM 处理缺页并校验**（用已 attest 的清单哈希/Merkle 树验证 host 提供的页），**host 只做搬运工**——与 TDX 迁移的"VMM 搬密文、模块校验"同构。
+
+3. **"快照"的另一半缺失：vCPU/设备状态**
+   - CCA 1.0 没有 Realm vCPU 状态导出/导入 ABI。该方案实际是"从共享镜像**冷启动** + 按需分页"，不是"从内存快照**恢复执行**"。
+   - 好处：启动比全量拷贝快；代价：没有 E2B 的 100ms 级恢复；设备状态仍需平台另行持久化。
+
+**若做研究原型，正确架构应是**：
+
+```
+[模板镜像 + 测量清单(Merkle)]  ← 托管在 host（公共、可验证）
+        │
+① 新 Realm：RMM 把只读段映射为"共享只读 granule"（模板密钥/公共页）
+        │  可写段 → RIPAS_EMPTY，缺页
+② 缺页：RMM 请求 → host 取页 → RMM 校验哈希 → 映射
+③ 写：stage-2 写故障 → RMM 分配私有 granule（Realm 密钥）→ 拷贝 → 重映射（COW）
+④ 引导完成：vCPU 状态来自正常启动（或未来 ABI 导入）
+```
+
+**今天不改架构能做的近似**：virtio-pmem / 只读块设备承载基础镜像 + guest 内需求分页 + overlayfs COW + **host page cache 跨 Realm 共享** + warm pool。能拿到"基础镜像页共享 + 惰性加载"；拿不到"快照恢复/分叉"。
+
+**安全提醒**：共享只读页引入跨 Realm 侧信道（Flush+Reload、执行路径推断）——公共代码场景可接受但需评估；每实例状态（熵/ID/密钥派生）必须 COW 或由 guest 重新生成；模板版本/测量必须绑定进 attestation。
+
 ---
 
 ## 5. 机密 VM 能实现什么样的"快照/恢复"（能力边界）
