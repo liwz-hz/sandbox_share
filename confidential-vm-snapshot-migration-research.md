@@ -214,8 +214,19 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 2. **"缺页交给 host"的准确路径与完整性边界**
    - CCA 中 stage-2 缺页先进入 **RMM**；RMM 把"该 IPA 需要 backing"的退出交给 host，host 再通过 RMI 创建/映射页（分配 granule、`RMI_DATA_CREATE` 从 NS 页拷贝内容、设置 S2AP 权限），由 **RMM 修改 RTT**——host **不能直接编辑页表**。
-   - 对共享只读映射的**写故障**：RMM 需要给该 Realm 分配一枚私有 granule 并**保留原页内容（COW）**。注意：**host 读不到 Realm 内存**（GPC），所以内容拷贝不能由 host 完成——要么由 **RMM** 拷贝（基线 RME 下 RMM 可访问 Realm PAS），要么由 **guest** 参与（stage-1 只读 + guest 侧 COW；MEC 下 RMM 有自己的 MECID，也读不到 Realm 页，只能 guest 拷贝）。
-   - 结论：方向对，但"trap 到 host → delegate 私有页 → 覆盖页表项"的实现要拆成"RMM 决策/拷贝 + host 分配 backing + RMM 改 RTT"。
+   - 对共享只读映射的**写故障**（COW）：**要按页的来源区分**——
+     - **host 自己产出的基础镜像页**：host 持有明文（它当初就是 `RMI_DATA_CREATE` 从 NS 页填进去的），COW 时 host 正常再 `DATA_CREATE` 一枚私有 granule 即可——**这就是普通 Realm 启动时 host 填充页面的流程**（✅ 关键修正：我此前"host 不能拷贝"说过头了）。
+     - **guest 运行期自己写出的页**（runtime memory snapshot）：host 没有明文，**不能**由 host 填充；需要 guest 导出或 RMM 支持（见下）。
+   - 结论：trap 路径是"RMM 决策 → host 分配/填充（若 host 有内容）→ RMM 改 RTT"；只有"host 无明文"的页才需要 RMM/guest 参与拷贝。
+
+**关于"快照导入/导出"：没有标准 ABI ≠ 不能做**（用户已用 demo 验证）。可选路径：
+
+- **(a) guest-assisted export**：guest 主动把内存/系统寄存器写进 NS 共享缓冲区，host 保存；恢复时 host `DATA_CREATE` 回注。可先由 guest 用 Realm 内密钥加密导出（避免明文落 host）。
+- **(b) `REC_ENTER` run-struct 的 GPR 捕获**：host 在 REC exit 时可读写通用寄存器，可实现部分 vCPU 状态保存；但系统寄存器（TTBR/SCTLR 等）与 GIC 状态不在 run struct 里，覆盖不完整。
+- **(c) 自定义 RMI/RMM 补丁**：在 RMM 中增加 export/import 命令（最接近 TDX 1.5 的 `TDH.EXPORT.*/IMPORT.*`）；RMM 是 TCB，测量可进 attestation。
+- **(d) QEMU/RME 模拟环境**：host（QEMU）直接读写 guest RAM，快照/恢复演示最容易成立，但**不能代表真机约束**（真机上 GPC 会拦住 host 对 Realm 页的访问）。
+
+⚠️ 待澄清：用户 demo 属于哪一类、覆盖了哪些状态（RAM / GPR / 系统寄存器 / GIC / 设备）、跑在真机还是模拟环境——这决定方案的"完整度"和"安全属性"。
 
 3. **"快照"的另一半缺失：vCPU/设备状态**
    - CCA 1.0 没有 Realm vCPU 状态导出/导入 ABI。该方案实际是"从共享镜像**冷启动** + 按需分页"，不是"从内存快照**恢复执行**"。
@@ -237,7 +248,7 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 
 **安全提醒**：共享只读页引入跨 Realm 侧信道（Flush+Reload、执行路径推断）——公共代码场景可接受但需评估；每实例状态（熵/ID/密钥派生）必须 COW 或由 guest 重新生成；模板版本/测量必须绑定进 attestation。
 
-**结论（最终修正版）**：你的方案**在基线 RME（MEC 关闭）上是可行的**——"Realm-state 模板 granule（host 不可写）+ 多 Realm 只读共享映射 + 写时 COW 到私有 granule"在架构上成立，且完整性天然优于 NS 页方案。需要补齐的是：① RMM 的"共享 granule"簿记与 RMI 能力（主要工程量）；② COW 的内容拷贝路径（基线由 RMM 拷贝；MEC 下只能 guest 参与）；③ MEC 平台的"共享加密上下文"扩展；④ **快照恢复**仍缺 vCPU/设备状态导出/导入 ABI（CCA 1.0）——这决定它是"共享模板的惰性启动"还是"内存快照恢复"。
+**结论（最终修正版）**：你的方案**在基线 RME（MEC 关闭）上是可行的**——"Realm-state 模板 granule（host 不可写）+ 多 Realm 只读共享映射 + 写时 COW 到私有 granule"在架构上成立，且完整性天然优于 NS 页方案。**快照/恢复也可以自建**（guest-assisted export / REC_ENTER GPR / 自定义 RMM 补丁；demo 已证明可行），关键在"状态覆盖度"与"安全语义（克隆/重放）"。需要补齐的是：① RMM 的"共享 granule"簿记与 RMI 能力（主要工程量）；② 对"host 无明文"的 runtime 页，COW 拷贝需要 guest/RMM 参与；③ MEC 平台的"共享加密上下文"扩展；④ 若要与 TDX 1.5 对等，需要定义标准的导出/导入语义（当前 CCA 1.0 无）。
 
 ---
 
