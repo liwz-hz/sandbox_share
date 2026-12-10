@@ -359,3 +359,90 @@ TDX 的迁移文档明确：**设备状态迁移在 TDX 模块的迁移模型之
 - **快照恢复**成熟吗？→ TDX 1.5 有迁移式实现（早期）；SEV 有 MA 机制；CCA 没有。
 - 机密 VM 能 **fork** 吗？→ 不能（TDX 明文禁止克隆；SEV 是迁移语义）。
 - 机密 VM 能用 **balloon 超分**吗？→ 能（guest 配合回收不透明页），这是唯一现实的密度杠杆。
+
+---
+
+## 附录 B：单服务器可行性流程设计（自定 ABI，可行性优先）
+
+> 前提（按用户环境）：真实 CCA 硬件；基于 TF-RMM 参考实现 + 自增 SMC；**单服务器内部**；接受非标准 ABI、不追求可移植性；目标 = 机密沙箱 + 共享模板 + 快照/恢复（跑通即可）。
+
+### B.1 设计取舍
+
+- **模板**：host 自产的基础镜像（内核/rootfs/应用）→ 放入**共享只读 Realm granule**（host 不可写 → 完整性天然成立）；多 Realm 只读映射。
+- **运行时**：写 → stage-2 写故障 → COW 到私有 granule（Realm 密钥，非 MEC 全局上下文）。
+- **快照**：暂停时导出私有页 + REC 上下文；恢复时回注；支持多次恢复（单机内视为克隆，接受）。
+- **不做**：跨服务器迁移、标准 ABI、MEC 平台（默认非 MEC；若启用 MEC 需 guest 协助导出）。
+
+### B.2 新增接口草图（SMC/RMI，示例命名）
+
+| 接口 | 作用 |
+|---|---|
+| `SMC_TEMPLATE_CREATE(pa_range)` | 将 granule 标记为模板共享（refcount=0，只读） |
+| `SMC_TEMPLATE_MAP(rec, ipa, pa_range, RO)` | 把模板 granule 映射进 Realm stage-2（只读） |
+| `SMC_TEMPLATE_REF(id, ±1)` | 引用计数（模板生命周期） |
+| `SMC_COW_FAULT(rec, ipa)` | 写故障：分配私有 granule、拷贝内容、改映射 RW |
+| `SMC_REC_EXPORT(rec, ns_buf)` / `SMC_REC_IMPORT(rec, ns_buf)` | REC 上下文（GPR + 系统寄存器）导出/导入 |
+| `SMC_MEM_EXPORT(rec, ipa_range, ns_buf)` | 私有页导出（RMM 读 Realm 页；非 MEC） |
+| `SMC_ATTEST(rec, nonce)` | 单机 freshness（克隆/重放策略） |
+
+### B.3 流程 A：模板创建（一次性）
+
+1. 准备基础镜像（host 侧文件：kernel、rootfs、应用层）；
+2. host 为每个页 `RMI_DATA_CREATE` 填充到 Realm-state granule（**普通启动流程**；内容来自 host 镜像，host 有明文）；
+3. RMM 把该 granule 集合标记为"模板共享"（refcount=0，RO），记录测量（可选 per-page hash 清单）；
+4. 写入模板注册表（template_id → pa 范围 + 测量 + 元数据）。
+
+### B.4 流程 B：沙箱创建（共享模板 + 惰性 COW）
+
+1. Orchestrator 创建 Realm（新 REC），用 `SMC_TEMPLATE_MAP` 映射模板 granule 为只读共享；可写区域标 `RIPAS_EMPTY`；
+2. host 设置 virtio 设备（块/网/vsock），准备 REC 入口；
+3. Realm 运行：
+   - **读模板页** → 直接命中共享 granule（无拷贝）；
+   - **首次写** → stage-2 权限故障 → RMM（`SMC_COW_FAULT`）：分配 Delegated 私有 granule → 从模板 granule 拷贝内容（非 MEC，RMM 可读）→ 映射 RW → 恢复；
+   - 后续写 → 原生写入私有页；
+4. 计量：模板共享页 = 1 份；每沙箱私有页 = 触碰页。
+
+### B.5 流程 C：快照（暂停）
+
+1. 暂停：host 停止进入 REC（通过定时器/设备中断让 vCPU 退出），等待 REC exit；
+2. 导出 REC 上下文：`SMC_REC_EXPORT`（GPR + 系统寄存器；GIC 虚拟状态在 host 侧另存）；
+3. 导出私有页：`SMC_MEM_EXPORT`（RMM 读私有页 → NS 缓冲；非 MEC）；或 guest-assisted export（guest 用 Realm 内密钥加密后写共享缓冲）；
+4. 存快照：私有页 + REC 上下文 + 设备状态（host 侧）+ 元数据（nonce/epoch、模板版本、测量）；
+   - 若需对 host 保密：guest 侧加密或 RMM 用服务器密钥加密（可选）；
+5. 按策略销毁/保留原 Realm。
+
+### B.6 流程 D：恢复 / 分叉
+
+1. 创建新 Realm；`SMC_TEMPLATE_MAP` 映射模板共享页（RO）；
+2. 回注私有页：host 从快照取页 → `RMI_DATA_CREATE` 到新的 Delegated granule（若加密则先解密——host 持密钥或恢复后由 guest 解密）；
+3. `SMC_REC_IMPORT` 导入 REC 上下文；恢复 GIC/设备状态（host 侧）；
+4. 进入 REC 继续执行；
+5. **分叉**：同一快照恢复 N 次；每次独立私有页、共享模板页；attestation 加 nonce/epoch（单机策略）。
+
+### B.7 状态覆盖清单（完整性检查）
+
+| 状态 | 存放位置 | 导出/恢复 |
+|---|---|---|
+| RAM 私有页 | Realm granule | RMM/guest 导出；host `DATA_CREATE` 回注 ✅ |
+| REC GPR/系统寄存器 | REC（RMM 内存） | `SMC_REC_EXPORT/IMPORT` ⚠️ 布局实现定义 |
+| GIC 虚拟状态（dist/redist/ICC） | host 侧 VGIC + REC 内 ICC_* | host 保存 + REC 导出 ⚠️ |
+| virtio 设备状态 | host（VMM） | host 侧保存（在 TEE 边界外）⚠️ |
+| 时间/定时器 | guest 内核 | 恢复后重同步（clocksource） |
+| 随机数/ID/密钥派生 | guest | 重新生成或 COW |
+
+### B.8 单服务器安全边界（用户接受的取舍）
+
+- 模板 granule host 不可写 → **模板完整性 ✅**
+- 私有页由 Realm 上下文保护（非 MEC 全局上下文）✅
+- 快照导出到 NS 缓冲 → **host 可读 ⚠️**（需保密则 guest 加密 / RMM 加密）
+- 共享页侧信道 ⚠️（单机接受）
+- 克隆/重放 → attestation nonce/epoch ⚠️（单机策略）
+- RMM 新增 SMC 是 **TCB 扩展**：需审计状态机、refcount、COW 原子性、异常路径
+
+### B.9 最小验证路径（demo 步骤）
+
+1. **RMM**：模板共享 granule + RO 映射（两个 Realm 读同一页）；
+2. **COW**：写触发私有页 + 内容一致性；
+3. **快照/恢复**（先不带共享模板）：REC + 私有页；
+4. **组合**：快照 + 共享模板 + COW；fork 2 个实例；
+5. **度量**：共享页数、私有页数、启动时间、恢复时间。
