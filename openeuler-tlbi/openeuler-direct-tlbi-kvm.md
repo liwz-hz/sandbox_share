@@ -18,6 +18,34 @@
 - **代价**：请求路由、last-pCPU 追踪、范围合并、迁移 flush、运行时开关、排除项（VFIO/Realm/pinned VMID）——复杂度和正确性要求高；
 - **状态**：v4 评审中、默认 off、EXPERIMENTAL；**不适用于**需要 SMMU 共享 stage-2（VFIO 直通）或 CCA Realm 的场景（必须回退广播）。
 
+### 0.1 一图看懂：广播 vs 定向
+
+```mermaid
+flowchart LR
+  subgraph OLD["默认：广播路径"]
+    A1["Host 改 guest 映射"] --> A2["广播 VMID TLBI<br/>inner-shareable 全域"]
+    A2 --> A3["所有 PE 都要处理<br/>（大量无效劳动）"]
+  end
+  subgraph NEW["本系列：Directed 路径"]
+    B1["Host 改 guest 映射"] --> B2["KVM_REQ_DIRECT_TLBI<br/>只发给本 VM 的 vCPU"]
+    B2 --> B3["vCPU 重入前<br/>本地非共享 VMID TLBI"]
+    B3 --> B4["只影响相关 pCPU"]
+  end
+```
+
+### 0.2 名词速查
+
+| 名词 | 含义 |
+|---|---|
+| TLBI / VMID | TLB 失效指令 / stage-2 的地址空间标识 |
+| DVM | 分布式虚拟内存：硬件传播 TLBI 的机制 |
+| inner-shareable | 同一一致性域内的所有 PE（通常≈全机） |
+| stage-2 | 虚拟化第二层翻译（guest 物理 → 宿主物理） |
+| VHE | Virtualization Host Extensions（本系列要求） |
+| SMMU | ARM IOMMU；VFIO 直通时共享 stage-2，**依赖广播 DVM** |
+| pinned VMID | 被嵌套虚拟化（UMMU）借用的 VMID，不能只本地失效 |
+| DAIF/DSB | 中断屏蔽 / 数据同步屏障（保证失效完成） |
+
 ---
 
 ## 1. 它解决什么问题
@@ -120,6 +148,19 @@ vCPU 重入 guest 前：本地执行"非共享 VMID TLBI"（当前 pCPU）+ DSB
 | **nVHE 模式** | 定向路径依赖 VHE 的 host 侧执行环境 | 编译期排除（`has_vhe()` 决定） |
 | **DVMBM** | 补丁说明：DVMBM 只限制 **S1 广播域**，与定向路径不冲突（v3 起移除排除） | 保持原状 |
 
+```mermaid
+flowchart TB
+  A["需要失效 stage-2"] --> B{"VHE 环境？"}
+  B -- "否" --> Z["广播 VMID TLBI"]
+  B -- "是" --> C{"Realm VM 或 pinned VMID？"}
+  C -- "是" --> Z
+  C -- "否" --> D{"有 VFIO 直通设备？"}
+  D -- "是" --> Z
+  D -- "否" --> E{"kvm_direct_tlbi 开关打开？"}
+  E -- "否" --> Z
+  E -- "是" --> F["定向：kick 本 VM vCPU<br/>重入前本地失效"]
+```
+
 ---
 
 ## 4. 上下文流程（完整时序）
@@ -148,6 +189,35 @@ kvm_flush_remote_tlbs() → 判定 kvm_direct_tlbi_available()=true
    │
    └─ vCPU 不在运行 → 下次进入前处理（不会漏）
 ```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant OS as Host 内核
+  participant K as KVM
+  participant V as vCPU（guest 运行中）
+  participant P as 物理 CPU
+  OS->>K: MMU notifier（munmap/mprotect/迁移）
+  K->>K: 更新 stage-2 页表 + DSB ISHST
+  K->>K: kvm_direct_tlbi_available() 判定
+  alt 定向可用
+    K->>V: 置 KVM_REQ_DIRECT_TLBI + IPI kick
+    V->>P: 退出 guest
+    P->>P: 本地非共享 VMID TLBI + DSB
+    V->>P: 重入 guest
+  else 不可用（VFIO/Realm/pinned/开关关）
+    K->>P: 广播 VMID TLBI（inner-shareable）
+  end
+  Note over V: vCPU 不在运行 → 下次进入前处理
+```
+
+步骤速记：
+
+1. Host 改映射 → KVM 更新 stage-2（`DSB ISHST` 发布）；
+2. `kvm_direct_tlbi_available()` 决定定向/广播；
+3. 定向：给本 VM 的 vCPU 置 `KVM_REQ_DIRECT_TLBI`，kick 正在运行的 vCPU；
+4. vCPU 重入 guest 前，在**当前 pCPU** 本地失效 + DSB；
+5. 不在运行的 vCPU 下次进入前处理；不可用时走广播。
 
 ### 4.2 vCPU 迁移路径
 

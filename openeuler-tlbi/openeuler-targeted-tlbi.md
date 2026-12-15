@@ -22,6 +22,36 @@
 
 **一句话结论**：定向 TLBI 的本质是**把"广播给所有 PE"改成"只通知真正持有该地址空间映射的 CPU"**——软件上用 `mm_cpumask`/vCPU 追踪，硬件上用 TLBID 域。收益在众核/多虚机场景显著，代价是复杂度、硬件依赖与正确性风险。
 
+### 0.1 一图看懂：问题 → 四层方案 → 收益
+
+```mermaid
+flowchart TB
+  P["问题：TLBI 默认广播到整个 inner-shareable 域<br/>128 核/多 VM 下大量无效失效，跑分不线性"]
+  P --> L1["L1 25.03 TLBi 优化（已发布）<br/>Host 关闭全域广播 + Guest 限定范围"]
+  P --> L2["L2 KVM Directed Stage-2（评审中）<br/>只 kick 本 VM 的 vCPU，重入前本地失效"]
+  P --> L3["L3 FEAT_TLBID（Armv9.3）<br/>TLBIP 指令带域 ID，只打域内 PE"]
+  P --> L4["L4 辅助：TLBI RANGE / local-only / 批量延迟"]
+  L1 --> R["收益：DVM/IPI 噪声下降<br/>众核线性度提升（local-only 实测 +5.7%~+8.0%）"]
+  L2 --> R
+  L3 --> R
+  L4 --> R
+```
+
+### 0.2 名词速查（先扫一眼）
+
+| 名词 | 含义 |
+|---|---|
+| TLBI | TLB 失效指令；默认向 inner-shareable 域广播 |
+| DVM | 分布式虚拟内存：硬件传播 TLBI 的机制 |
+| inner-shareable | 同一缓存一致性域内的所有 PE（通常≈全机） |
+| VMID | stage-2 TLB 的地址空间标识（每个 VM 一个） |
+| stage-2 | 虚拟化第二层地址翻译（guest 物理地址 → 宿主物理地址） |
+| VHE | Virtualization Host Extensions（KVM 的 host 模式） |
+| mm_cpumask | 记录"哪些 CPU 跑过该地址空间"的位图 |
+| SMMU | ARM 的 IOMMU；VFIO 直通时共享 stage-2，依赖广播 DVM |
+| pinned VMID | 被嵌套虚拟化（UMMU）借用的 VMID，不能只本地失效 |
+| TLBID / vDomain | Armv9.3 的 TLBI 域 / KVM 给 guest 的虚拟域 |
+
 ---
 
 ## 1. 背景：ARM64 的 TLB 失效为什么贵
@@ -106,6 +136,19 @@ flush_tlb_*()  ← 计算失效范围（地址/页数）
         │
         ▼
 等待所有目标完成（IPI ack / DSB），然后才允许释放旧页表
+```
+
+```mermaid
+flowchart TB
+  A["进程改页表<br/>（munmap / mprotect）"] --> B["flush_tlb_*()<br/>计算失效范围"]
+  B --> C{"除本 CPU 外<br/>mm_cpumask 里还有 CPU？"}
+  C -- "没有" --> D["本地 TLBI（L4 local-only）"]
+  C -- "有" --> E{"硬件支持 TLBID？"}
+  E -- "是" --> F["TLBIP 带域 ID<br/>只通知域内 CPU（L3）"]
+  E -- "否" --> G["IPI 定向通知<br/>逐个目标 CPU（L1）"]
+  D --> H["DSB 完成 → 可释放旧页表"]
+  F --> H
+  G --> H
 ```
 
 ### 3.4 启用方式（✅ 文档原文）
@@ -236,6 +279,19 @@ Guest 内 TLBI（带 vDomain ID）
         │  硬件只通知"域内 PE"
         ▼
 仅运行该 vDomain vCPU 的物理 CPU 执行失效
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as Guest 内核
+  participant K as KVM
+  participant H as 物理 CPU（PE）
+  G->>K: KVM_ARM_VCPU_SET_VDOMAIN（vDomain 位图）
+  K->>K: 维护 vDomain → pCPU 映射
+  K->>H: vCPU load 时重编程 VTLBID(n)_EL2
+  G->>H: TLBI（带 vDomain ID）
+  H-->>H: 只通知域内 PE（运行该 vDomain vCPU 的 pCPU）
 ```
 
 ### 5.5 依赖与限制
