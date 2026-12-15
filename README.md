@@ -17,6 +17,7 @@
 | [confidential-vm-snapshot-migration-research.md](confidential-vm-snapshot-migration-research.md) | **机密 VM 专题**：TDX/SEV-SNP/CCA 的机密沙箱现状、为什么"基于快照的内存超分"在机密模型下结构性不可行（加密不可见/禁止克隆/信任反转）、TDX 1.5/SEV-SNP/CCA 的迁移与检查点恢复成熟度、限制约束与对 agent 沙箱的启示（含来源与核实状态标注） |
 | [cpu-ai-insights/cpu-ai-competitiveness.md](cpu-ai-insights/cpu-ai-competitiveness.md) | **CPU × AI 竞争力洞察**：ARM 服务器 CPU（Neoverse/SVE2/SME/SME2/KleidiAI/带宽/CXL 3.0）为主、x86 AMX/AVX-512 对照；推理经济学（decode 带宽/compile 算力）、agent 负载画像（多 agent 核数与内存模型）、六个可发挥的独特价值与风险（附论文/厂商来源） |
 | [model-quantization/quantization-guide.md](model-quantization/quantization-guide.md) | **量化全流程教程**：直觉与数字账 → 原理（仿射/outlier/GPTQ/AWQ/SmoothQuant/旋转）→ 格式与工具速查 → Qwen4-35B-A3B（MoE）实战（AWQ/GPTQ/FP8/GGUF 命令）→ KV cache 量化专章 → 混合精度 → 评估与避坑清单 |
+| [openeuler-tlbi/openeuler-targeted-tlbi.md](openeuler-tlbi/openeuler-targeted-tlbi.md) | **openEuler 定向 TLBI 研究**：ARM64 TLB 广播为什么贵；四层方案（25.03 Host/Guest TLBi 优化、KVM directed stage-2、Armv9.3 FEAT_TLBID/vTLBID、TLBI RANGE/local-only）；上下文流程、优缺点、收益实测与配置方式 |
 
 ## 核心结论速览
 
