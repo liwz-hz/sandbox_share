@@ -19,7 +19,8 @@
 | [model-quantization/quantization-guide.md](model-quantization/quantization-guide.md) | **量化全流程教程**：直觉与数字账 → 原理（仿射/outlier/GPTQ/AWQ/SmoothQuant/旋转）→ 格式与工具速查 → Qwen4-35B-A3B（MoE）实战（AWQ/GPTQ/FP8/GGUF 命令）→ KV cache 量化专章 → 混合精度 → 评估与避坑清单 |
 | [openeuler-tlbi/openeuler-targeted-tlbi.md](openeuler-tlbi/openeuler-targeted-tlbi.md) | **openEuler 定向 TLBI 特性谱系（逐特性重写版）**：7 个特性分开讲——TLBI RANGE（upstream）、TLBI_IPI（openEuler）、HCR_NOFB（25.03）、DVMBM（HiSi）、Local-only（PR）、Directed Stage-2（v4 未合并）、FEAT_TLBID/vTLBID（RFC/未合并）；每个特性标注上库状态、核心流程角色、互斥/依赖；附总览表、互斥矩阵与流程图 |
 | [openeuler-tlbi/openeuler-direct-tlbi-kvm.md](openeuler-tlbi/openeuler-direct-tlbi-kvm.md) | **Direct TLBI 专题（未合并补丁系列）**：KVM arm64 `Directed stage-2 TLB invalidation`（OLK-6.6 v4）——不广播 VMID TLBI、只 kick 本 VM vCPU、重入前本地失效；机制细节、上下文流程、v1→v4 演进、VFIO/Realm/pinned 排除项与风险评估（明确区别于 25.03 已发布特性与 FEAT_TLBID） |
-| [openeuler-tlbi/openeuler-tlbi-2503-patches.md](openeuler-tlbi/openeuler-tlbi-2503-patches.md) | **25.03 TLBi 优化补丁清单与溯源**：openEuler-1.0-LTS 10 补丁系列（2021-12，v1/v2）逐条链接；Gitee issue #I4BLL0 动机数据；`disable_tlbflush_is` 与 `HCR_EL2.FB`（kvm-arm.hcr_nofb）两项核心补丁细读；25.03 配置 ↔ 补丁映射；OLK-6.6 后续修复线索 |
+| [openeuler-tlbi/openeuler-tlbi-2503-patches.md](openeuler-tlbi/openeuler-tlbi-2503-patches.md) | **25.03 TLBi 优化补丁清单与溯源**：openEuler-1.0-LTS 10 补丁系列（2021-12，v1/v2）逐条链接；Gitee issue #I4BLL0 动机数据；`disable_tlbflush_is` 与 `HCR_EL2.FB`（kvm-arm.hcr_nofb）两项核心补丁细读；25.03 配置 ↔ 补丁映射；OLK-6.6 后续修复线索；§8 代码导读、§10 流程图、§11 核心路径 |
+| [openeuler-tlbi/mm-context-primer.md](openeuler-tlbi/mm-context-primer.md) | **arm64 mm/context 前置知识**：ASID/TTBR0/switch_mm/context.c ASID 分配器/mm_cpumask 从零讲起；上下文切换、TLB 失效、mm_cpumask 三条核心路径（Mermaid 图）；补丁改动逐条映射；常见误区 |
 
 ## 核心结论速览
 
