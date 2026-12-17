@@ -512,3 +512,146 @@ flowchart LR
 | host 进程 | host mm | IPI：mm_cpumask(mm)；广播：全 host | host cmdline `disable_tlbflush_is` |
 | guest 进程 | guest mm（stage-1） | IPI：guest vCPUs；FB=1：全 host 广播 | guest 内核 TLBI_IPI + host `kvm-arm.hcr_nofb` |
 | KVM（stage-2） | guest stage-2 | 全 host（VMID 广播） | 未覆盖（Directed Stage-2 未合并） |
+
+---
+
+## 11. 代码核心路径流程解读（函数级）
+
+> 这一节把"图"落到函数：一次 TLB 失效从入口到 `__tlbi` 指令的完整调用链 + 关键代码。
+
+### 11.1 Host 路径：一次 `munmap` 的完整调用链
+
+```
+用户态 munmap()
+  └─ vm_munmap() → do_munmap() → unmap_region()
+       └─ tlb_finish_mmu() → flush_tlb_mm_range() / flush_tlb_range()
+            └─ arch/arm64 的 flush_tlb_*  ← 下面的分支点
+```
+
+分支点（`arch/arm64/kernel/tlbflush.c`）：
+
+```c
+void flush_tlb_mm(struct mm_struct *mm)
+{
+	if (unlikely(test_tlbi_ipi_mm()))          // ← disable_tlbflush_is 的 mm bit
+		on_each_cpu_mask(mm_cpumask(mm),    // ← 目标 = 跑过该 host mm 的物理 CPU
+				 ipi_flush_tlb_mm, (void *)mm, true);  // true=等全部完成
+	else
+		__flush_tlb_mm(mm);                 // 广播：__tlbi(aside1is) 整个 IS 域
+}
+
+static inline void ipi_flush_tlb_mm(void *arg)  // ← IPI 处理器（每个目标 CPU 上执行）
+{
+	struct mm_struct *mm = arg;
+	local_flush_tlb_mm(mm);                     // ← dsb(nshst); __tlbi(aside1); dsb(nsh)
+}
+```
+
+**三条路径同一模板**：
+
+| 入口 | 判断 | IPI 处理器 | 本地指令 |
+|---|---|---|---|
+| `flush_tlb_mm(mm)` | `test_tlbi_ipi_mm()` | `ipi_flush_tlb_mm` → `local_flush_tlb_mm` | `__tlbi(aside1)`（非 IS） |
+| `flush_tlb_page_nosync(vma,uaddr)` | `test_tlbi_ipi_page()` | `ipi_flush_tlb_page_nosync` → `__local_flush_tlb_page_nosync` | `__tlbi(vale1)` |
+| `__flush_tlb_range(vma,start,end,…)` | `test_tlbi_ipi_range()` | `ipi_flush_tlb_range` → `__local_flush_tlb_range` | `__tlbi(vale1/vae1)` |
+
+`__flush_tlb_range` 的细节（02/10 原始实现，04/10 只是把 `disable_tlbflush_is` 换成按位判断）：
+
+```c
+void __flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+		       unsigned long end, unsigned long stride, bool last_level)
+{
+	unsigned long asid = ASID(vma->vm_mm);
+	start = round_down(start, stride);
+	end = round_up(end, stride);
+
+	if ((end - start) >= (MAX_TLBI_OPS * stride)) {   // 范围太大 → 退化成 flush_tlb_mm
+		flush_tlb_mm(vma->vm_mm);
+		return;
+	}
+	stride >>= 12;                                  // 换算成 4K 单位
+	start = __TLBI_VADDR(start, asid);
+	end = __TLBI_VADDR(end, asid);
+
+	if (disable_tlbflush_is) {
+		struct tlb_args ta = {
+			.ta_start = start, .ta_end = end,
+			.ta_stride = stride, .ta_last_level = last_level,
+		};
+		on_each_cpu_mask(mm_cpumask(vma->vm_mm), ipi_flush_tlb_range, &ta, true);
+	} else { ... /* 广播循环：__tlbi(vale1is/vae1is) */ }
+}
+```
+
+**读法**：
+- 入口函数 `flush_tlb_mm/page_nosync/__flush_tlb_range` 都在 `arch/arm64/kernel/tlbflush.c`；
+- **判断 → `on_each_cpu_mask(mm_cpumask(mm), ipi_flush_*, arg, true)` → 目标 CPU 跑 `ipi_flush_*` → `local_flush_*` → `__tlbi(非 IS)`**；
+- `true` = 等所有 IPI 完成才返回（shootdown 语义：页表释放前必须完成）；
+- 范围太大时退化成 `flush_tlb_mm`（避免软锁死）。
+
+### 11.2 Guest 路径：同一套代码在 guest 内核里
+
+```
+guest 用户态 munmap()
+  └─ guest 内核 flush_tlb_*  ← 与 host 完全相同的代码（arch/arm64/kernel/tlbflush.c）
+       ├─ guest 开了 TLBI_IPI（guest cmdline disable_tlbflush_is）
+       │     → on_each_cpu_mask(guest mm_cpumask, ipi_flush_*, arg, true)
+       │     → 目标 vCPU 收到 guest IPI（SGI）→ local_flush_* → __tlbi(aside1/vale1/vae1)（本地）
+       └─ guest 没开（广播型）
+             → 发 __tlbi(aside1is/vale1is)（广播型指令）
+             → 硬件看 HCR_EL2.FB：
+                  FB=1（默认）→ 在 IS 域广播 → 全 host CPU 处理（噪声）
+                  FB=0（kvm-arm.hcr_nofb=1）→ 只本地失效 → 其他 vCPU 漏刷（所以必须配 TLBI_IPI）
+```
+
+**guest 与 host 的差别只在"CPU 集合"**：host 的 `mm_cpumask` 是物理 CPU 集合，guest 的 `mm_cpumask` 是 vCPU 集合；guest 的 IPI 是 SGI（走 GIC 到其他 vCPU），不是 host 的 IPI。
+
+### 11.3 KVM 的 FB 路径（`kvm_emulate.h` + `arm.c`）
+
+```c
+// 每次 vCPU 上 CPU 时调用：kvm_arch_vcpu_load(vcpu, cpu)
+if (*last_ran != vcpu->vcpu_id) {                 // 原有路径：同 pCPU 换 vCPU
+	kvm_call_hyp(__kvm_flush_cpu_context, vcpu);
+	*last_ran = vcpu->vcpu_id;
+	flushed = true;
+}
+/* FB 清除后，vCPU 迁到新 pCPU 也必须 nuke 上下文（否则新 pCPU 留旧翻译） */
+if (unlikely(kvm_hcr_nofb) && vcpu->pre_pcpu != cpu && !flushed)
+	kvm_call_hyp(__kvm_flush_cpu_context, vcpu);
+```
+
+调用链：`kvm_arch_vcpu_load()` → `kvm_call_hyp(__kvm_flush_cpu_context, vcpu)`（EL2 hyp stub，arch/arm64/kvm/hyp/ 下）→ 失效 vCPU 的上下文/EL1 翻译缓存。
+
+### 11.4 KVM stage-2 路径（不在 25.03 内，作对照）
+
+```
+kvm_flush_remote_tlbs() / kvm_tlb_flush_vmid_range()
+  → kvm_call_hyp(__kvm_tlb_flush_vmid / __kvm_tlb_flush_vmid_range)
+  → __tlbi(vmalls12e1is / range)     ← VMID 广播，仍是全 IS 域
+```
+→ 这就是 Directed Stage-2 TLBI 系列（v4 未合并）要替换的部分。
+
+### 11.5 代码锚点速查
+
+| 文件 | 函数/符号 | 看什么 |
+|---|---|---|
+| `arch/arm64/kernel/tlbflush.c` | `disable_tlbflush_is_setup`、`test_tlbi_ipi_*`、`flush_tlb_mm/page_nosync/__flush_tlb_range`、`ipi_flush_tlb_*` | 参数解析、按位判断、分发、IPI 处理器 |
+| `arch/arm64/include/asm/tlbflush.h` | `local_flush_tlb_mm`（`aside1`，nsh）vs `#else` 的 `aside1is/vale1is/vae1is`（ish） | 指令级"本地 vs 广播" |
+| `arch/arm64/include/asm/mmu_context.h` | `switch_mm()` | 切 mm 时 `test_tlbi_ipi_switch()` → 清 `mm_cpumask` + `local_flush_tlb_mm` |
+| `arch/arm64/kernel/smp.c`、`arch/arm64/mm/context.c` | `mm_cpumask` 维护 | "该通知谁"的位图（01/10） |
+| `arch/arm64/include/asm/kvm_emulate.h` | `vcpu_reset_hcr()` | `kvm_hcr_nofb` → `&= ~HCR_FB` |
+| `virt/kvm/arm/arm.c` | `early_hcr_nofb_cfg`、`kvm_arch_vcpu_load()` | `kvm-arm.hcr_nofb` 解析；vCPU 迁移时 `__kvm_flush_cpu_context` |
+
+### 11.6 一张图串起代码路径
+
+```mermaid
+flowchart TB
+  A["用户态 munmap/mprotect"] --> B["tlb_finish_mmu → flush_tlb_*"]
+  B --> C{"test_tlbi_ipi_<flag>()"}
+  C -- "false（默认/bit 未开）" --> D["__flush_tlb_* → __tlbi(aside1is/vale1is) 广播"]
+  C -- "true（bit 已开）" --> E["on_each_cpu_mask(mm_cpumask(mm), ipi_flush_*, arg, true)"]
+  E --> F["目标 CPU 上 ipi_flush_*"]
+  F --> G["local_flush_* → __tlbi(aside1/vale1) + dsb(nsh)"]
+  D --> H["返回"]
+  G --> H
+```
