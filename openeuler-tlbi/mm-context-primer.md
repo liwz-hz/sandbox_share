@@ -253,7 +253,44 @@ __cpu_disable()          → clear_tasks_mm_cpumask(cpu)
 
 ---
 
-## 7. 参考
+## 8. 补充问答：`mm_cpumask` 清理时机 & IPI 中断路径
+
+### 8.1 `mm_cpumask` 什么时候清？
+
+| 时机 | 代码 | 清什么 |
+|---|---|---|
+| **换新 ASID** | `context.c: new_context()` → `cpumask_clear(mm_cpumask(mm))`（01/10） | 整个位图清零（旧 ASID 的 TLB 项作废，重新积累） |
+| **切走 + switch 位打开** | `mmu_context.h: switch_mm()` → `cpumask_clear_cpu(cpu, mm_cpumask(prev))` + `local_flush_tlb_mm(prev)`（02/10+04/10） | 只清"本 CPU"这一位 |
+| **CPU 下线（热插拔）** | `kernel/smp.c: __cpu_disable()` → `clear_tasks_mm_cpumask(cpu)` | 把所有任务 mm 里该 CPU 的位清掉 |
+| **mm 销毁** | `mm_struct` 释放（`mmput`/`mmdrop` 路径） | 整个位图随 mm 一起没了 |
+
+**注意**：不打开 `switch` 位时，切走**不清**——bit 只增不减（保守超集，多 IPI 几个 CPU，不会漏）。
+
+### 8.2 IPI 是什么中断？要改中断处理吗？
+
+**不是 LPI**。arm64 Linux 的 IPI 走 **GIC SGI（Software Generated Interrupt，0–15）**，不是 LPI（LPI 是给 MSI/PCIe ITS 用的）。调用链：
+
+```
+on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, arg, true)
+  → smp_call_function_many(...)            [kernel/smp.c]
+      → arch_send_call_function_ipi_mask() [arm64: smp_cross_call → GIC SGI]
+          → 目标 CPU：handle_IPI(IPI_CALL_FUNC)   [arch/arm64/kernel/smp.c]
+              → generic_smp_call_function_single_interrupt()
+                  → csd->func(csd->info) = ipi_flush_tlb_mm(arg)
+                      → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+```
+
+**要不要适配？不需要新增中断处理**：
+- 复用现有 `smp_call_function_many` / `IPI_CALL_FUNC` 通用机制（`on_each_cpu_mask` 就是它的封装）；
+- 新代码只是"回调函数"（`ipi_flush_tlb_mm/page_nosync/range`），在目标 CPU 的硬中断上下文里执行（关中断）；
+- 不需要新中断号、不动 GIC、不动 `handle_IPI`；
+- guest 侧同理：guest 的 IPI 是虚拟 SGI（KVM VGIC 注入），guest 的 `handle_IPI` 走的还是同一套代码。
+
+**`true` 的含义**：`on_each_cpu_mask(..., true)` 会等所有目标 CPU 执行完回调才返回（completion）——保证页表释放前 shootdown 已完成。
+
+---
+
+## 9. 参考
 
 - 补丁 01/10（mm_cpumask 恢复）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
 - 补丁 02/10（boot param + 实现）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/XUBD3BU4G4PNWV3JPQ7NUZM254VZ5C2T/
