@@ -464,6 +464,45 @@ sequenceDiagram
   A->>A: csd_lock_wait 自旋观察到 LOCK 清零 → 返回
 ```
 
+### 7.5 粒度保持：page / range / mm 各自独立，不放大到 all
+
+**是的，三种粒度各自一条 IPI 路径，目标 CPU 上重放的是同粒度的本地失效指令，不会放大到 all。** 目标集合也始终是 `mm_cpumask(mm) ∩ cpu_online_mask`（跑过该 mm 的 CPU），不是所有 CPU。
+
+| 入口 | 判断位 | IPI 回调 | 目标 CPU 本地指令 | 失效范围 |
+|---|---|---|---|---|
+| `flush_tlb_page_nosync(vma, uaddr)` | `test_tlbi_ipi_page()`（`page`） | `ipi_flush_tlb_page_nosync` → `__local_flush_tlb_page_nosync(addr)` | `dsb(nshst); __tlbi(vale1, addr); __tlbi_user(vale1, addr); dsb(nsh)` | **单个地址** |
+| `__flush_tlb_range(vma, start, end, stride, last_level)` | `test_tlbi_ipi_range()`（`range`） | `ipi_flush_tlb_range` → 循环 `__local_flush_tlb_range(addr, last_level)` | `dsb(nshst); __tlbi(vale1/vae1, addr); ...; dsb(nsh)` 每条 stride 一次 | **原 range 内每条 stride**（与广播版 `___flush_tlb_range` 循环次数相同） |
+| `flush_tlb_mm(mm)` | `test_tlbi_ipi_mm()`（`mm`） | `ipi_flush_tlb_mm` → `local_flush_tlb_mm(mm)` | `dsb(nshst); __tlbi(aside1, asid); __tlbi_user(aside1, asid); dsb(nsh)` | **整个地址空间**（按 ASID，只有调用方本来就要 flush 整个 mm 时才会走） |
+
+range 回调的实际代码（02/10）：
+
+```c
+static inline void ipi_flush_tlb_range(void *arg)
+{
+	struct tlb_args *ta = (struct tlb_args *)arg;
+	unsigned long addr;
+
+	for (addr = ta->ta_start; addr < ta->ta_end; addr += ta->ta_stride)
+		__local_flush_tlb_range(addr, ta->ta_last_level);
+}
+```
+
+**需要注意的两个既有回退/例外（都不是本优化引入的放大）**：
+
+1. **range 超长回退到 `flush_tlb_mm`（上游原有逻辑）**：
+   ```c
+   if ((end - start) >= (MAX_TLBI_OPS * stride)) {   // MAX_TLBI_OPS = PTRS_PER_PTE = 512
+   	flush_tlb_mm(vma->vm_mm);
+   	return;
+   }
+   ```
+   范围超过 512 条 stride 时退化为整 mm 失效（为避免软锁死）。回退后走 `flush_tlb_mm()`，**看的是 `mm` 位**：`disable_tlbflush_is=range` 单独打开时，回退的 `flush_tlb_mm` 仍走广播；`range,mm` 都开时，这次整 mm 失效也只 IPI `mm_cpumask`。无论哪种，都不会变成全机 all-cpu 广播（除非 `mm` 位没开时的原有广播行为）。
+2. **`flush_tlb_all()`（全局内核映射失效，`vmalle1is`）不在本系列范围内**：它没有 per-mm 目标集合，仍保持广播。四个参数位里的 **`mm` ≠ `all`**——`mm` 是按 ASID 失效该进程地址空间（`aside1`），不是 `flush_tlb_all()`。
+
+另外，`flush_tlb_page()`（非 nosync 版本）仍是 `flush_tlb_page_nosync()` + 调用方 `dsb(ish)`；`flush_tlb_range()` 对 vma 的薄封装最终都落到 `__flush_tlb_range()` 或 `flush_tlb_mm()`，所以没有第三条"变成 all"的路径。
+
+**实现细节**：IPI 版 range 在目标 CPU 上每个地址都各带一对 `dsb(nshst)/dsb(nsh)`（`__local_flush_tlb_range` 内部），而广播版是整个循环只有一个 `dsb(ishst)` + 结尾一个 `dsb(ish)`——粒度没变，但目标 CPU 上屏障次数更多，这是代码实现层面的差异。
+
 ---
 
 ## 8. 参考

@@ -555,6 +555,8 @@ static inline void ipi_flush_tlb_mm(void *arg)  // ← IPI 处理器（每个目
 | `flush_tlb_page_nosync(vma,uaddr)` | `test_tlbi_ipi_page()` | `ipi_flush_tlb_page_nosync` → `__local_flush_tlb_page_nosync` | `__tlbi(vale1)` |
 | `__flush_tlb_range(vma,start,end,…)` | `test_tlbi_ipi_range()` | `ipi_flush_tlb_range` → `__local_flush_tlb_range` | `__tlbi(vale1/vae1)` |
 
+**粒度保持（不放大）**：三条路径各自独立、各自一个 flag bit；IPI 目标 = `mm_cpumask(mm) ∩ online`；page 在目标 CPU 只重放单个 `vale1`，range 按原 `stride` 循环重放同样条数（`ipi_flush_tlb_range` 里 `for (addr = ta_start; addr < ta_end; addr += ta_stride)`），mm 才用 `aside1`。range 超过 `MAX_TLBI_OPS * stride` 回退 `flush_tlb_mm()` 是上游原有逻辑（回退看 `mm` 位）；`flush_tlb_all()`（`vmalle1is`，全局内核映射）不在本系列内、仍广播——四个位里的 `mm` 是"地址空间级"，不是 `all`。详见 `mm-context-primer.md` §7.5。
+
 `__flush_tlb_range` 的细节（02/10 原始实现，04/10 只是把 `disable_tlbflush_is` 换成按位判断）：
 
 ```c
