@@ -312,6 +312,8 @@ if (prev != next) {
 **读法**：`switch` flag 打开时，切走 `prev` 时**清本 CPU 在 `prev` 的 mm_cpumask 位**（以后 flush `prev` 不用再 IPI 本 CPU）并**本地 flush `prev`**（`local_flush_tlb_mm` 的非 IS 版）。
 ⚠️ 注意：参数文档写 "switch  don't local_flush_tlb_mm when switch_mm"，但代码里 `test_tlbi_ipi_switch()` 为真才执行 `clear + local_flush_tlb_mm`——**读代码以这里为准**（文档措辞容易误读）。
 
+**澄清**：这里**不比较 CPU、不给"之前的 CPU"发 IPI**；`prev`/`next` 是 mm（地址空间），`cpu` 是当前执行 switch 的 CPU。`local_flush_tlb_mm(prev)` 就是本 CPU 上按 `ASID(prev)` 的整地址空间失效（`aside1`，非 IS），不是全机 flush。`switch` 位的意义正是让 `mm_cpumask` 的范围可控：切走即"摘掉自己 + 本地清 prev"，使 mask ≈ 当前正在跑该 mm 的 CPU 集合；不开则 bit 只增不减（保守超集，IPI 扇出变大）。任务迁移（A→B）时，B 登记进新 mm 的 mask、A 的位要等 A 下次切走时才清——期间 `flush_tlb_mm(M)` 会同时 IPI 到 A 和 B，不漏刷。详见 `mm-context-primer.md` §7.6。
+
 ### 8.6 `mm_cpumask` 维护（01/10）
 
 ```c

@@ -503,6 +503,48 @@ static inline void ipi_flush_tlb_range(void *arg)
 
 **实现细节**：IPI 版 range 在目标 CPU 上每个地址都各带一对 `dsb(nshst)/dsb(nsh)`（`__local_flush_tlb_range` 内部），而广播版是整个循环只有一个 `dsb(ishst)` + 结尾一个 `dsb(ish)`——粒度没变，但目标 CPU 上屏障次数更多，这是代码实现层面的差异。
 
+### 7.6 `switch_mm` 清的是"本 CPU 在 prev 的位"，不是给"之前的 CPU"发 flush
+
+**先纠正两个容易混淆的点**：
+
+1. `switch_mm(prev, next, tsk)` 里 **没有比较 CPU**：`prev`/`next` 是两个 `mm_struct *`（地址空间），条件 `prev != next` 表示"要换地址空间"；`cpu = smp_processor_id()` 是**当前正在执行这次 switch 的 CPU**（即将运行 `next` 的那个 CPU）。
+2. **不给"之前的 CPU"发 IPI**，也不做整机 TLB 全清。`switch` 位打开时只做两件事，且**只作用于本 CPU**：
+
+```c
+// arch/arm64/include/asm/mmu_context.h（04/10 版本）
+if (prev != next) {
+	__switch_mm(next);          // → check_and_switch_context(next, cpu)：快路径 cpumask_set_cpu(cpu, mm_cpumask(next))（01/10）
+				    //   慢路径 new_context() 先 cpumask_clear(mm_cpumask(next)) 再回到快路径 set 本 CPU
+#ifdef CONFIG_ARM64_TLBI_IPI
+	if (unlikely(test_tlbi_ipi_switch())) {          // 只有 cmdline 带 switch 位才做
+		cpumask_clear_cpu(cpu, mm_cpumask(prev)); // ① 摘掉"本 CPU"在 prev 的位
+		local_flush_tlb_mm(prev);                 // ② 本 CPU 上按 ASID(prev) 失效（aside1 / dsb nsh，非 IS、不广播）
+	}
+#endif
+}
+```
+
+- `local_flush_tlb_mm(prev)` 清的是 **prev 这个地址空间在本 CPU 上的全部 TLB 项**（`__tlbi(aside1, ASID(prev))`），不是整个 CPU 的 TLB 全清（不是 `vmalle1` / `flush_tlb_all`），也不影响其他 CPU。
+
+**任务迁移（CPU A → CPU B）的时间线**：
+
+| 步骤 | 动作 | 结果 |
+|---|---|---|
+| 1. CPU B 上 `switch_mm(prev=旧mm, next=M)` | `__switch_mm(M)` 把 B 登记进 `mm_cpumask(M)`；清 B 在旧 mm 的位 + 本地 flush 旧 mm | **不碰 A**；`mm_cpumask(M)` 此时含 A、B |
+| 2. 期间若有人 `flush_tlb_mm(M)` | IPI 目标 = `mm_cpumask(M)` = {A, B} | A 的旧项也会被 flush → 不漏刷 |
+| 3. CPU A 下次 `switch_mm(prev=M, next=其他)` | 清 A 在 `mm_cpumask(M)` 的位 + 本 CPU `local_flush_tlb_mm(M)` | A 的旧项在切走时被本地清掉 |
+| 4. 之后 | `mm_cpumask(M)` 只剩 B | 再 flush M 只 IPI B |
+
+若切到 kernel 线程 / `prev == next`（lazy TLB、借用 `active_mm`），则**不清**——保守保留该位。
+
+**所以"只有这样才能维护 `mm_cpumask` 范围可控"是对的**：
+
+- **不开 `switch` 位**：bit 只增不减（只有 `new_context()` 换 ASID、CPU 下线 `clear_tasks_mm_cpumask`、mm 销毁时清）→ 保守超集：一个长期存在的进程被调度到过的 CPU 都留在 mask 里，IPI 扇出随时间变大；
+- **开 `switch` 位**：切走即"摘掉自己 + 本地 flush"→ `mm_cpumask` ≈ **当前正在运行该 mm 的 CPU 集合**（加上 lazy borrow 的保守残留），范围小且精确；
+- **正确性前提**：摘 bit 必须与清本 CPU 上 prev 的 TLB 项绑在一起——先 `cpumask_clear_cpu` 再 `local_flush_tlb_mm(prev)`；否则清位后未来 flush prev 不再 IPI 本 CPU，而本 CPU 还留着旧翻译 → 漏刷；
+- **代价**：每次上下文切换多一次本地 `aside1 + dsb(nsh)`，所以单独给一个 `switch` 位按需开启；
+- **另一处收缩**：`new_context()` 换新 ASID 时 `cpumask_clear(mm_cpumask(mm))`（01/10）——旧 ASID 的 TLB 项作废，mask 清零后当前 CPU 再由快路径 set 自己。
+
 ---
 
 ## 8. 参考
