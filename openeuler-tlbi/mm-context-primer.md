@@ -62,6 +62,23 @@
   - CPU 上线/下线：`secondary_start_kernel` / `__cpu_disable`（smp.c）。
 - **历史背景**：上游 commit `38d96287504a` "arm64: mm: kill mm_cpumask usage" 曾经删掉了 arm64 的 mm_cpumask 维护（因为 arm64 当时靠广播 TLBI，不需要知道谁跑过）；**01/10 把它 revert 回来**——IPI 定向必须知道"该通知谁"。
 
+#### 1.5.1 它到底记了什么？（常见误解）
+
+| 问题 | 答案 |
+|---|---|
+| 记的是"谁"？ | **CPU 编号**（`cpumask_t`，每个 bit = 一个物理 CPU / guest 里的一个 vCPU）。不记任务/PID |
+| 记在哪？ | **每个 `mm_struct` 里**（`mm_cpumask(mm)` 宏 → `mm->cpu_vm_mask`）。**不是全局表** |
+| 记多久？ | **从上次重置以来**"哪些 CPU 加载过这个 mm 的页表"——是一段**历史**，且是保守超集（可能含已不再跑该 mm 的 CPU） |
+| 什么时候 set | CPU 切到该 mm：`check_and_switch_context` 快路径（01/10）；CPU 启动 `secondary_start_kernel` |
+| 什么时候 clear | 换新 ASID：`new_context`（01/10）；切走且 `switch` 位打开：`switch_mm`（02/10+04/10）；CPU 下线：`clear_tasks_mm_cpumask` |
+| 谁读它 | `flush_tlb_mm/page/range` → `on_each_cpu_mask(mm_cpumask(mm), …)`（IPI 目标集合） |
+
+**为什么是 per-mm 而不是全局**：TLB 失效要回答的是"**这个地址空间的 ASID 在哪些 CPU 上可能还有 TLB 项**"——目标集合随 mm 而变。一张全局表（所有 CPU × 所有 mm）没有意义，也没人维护。
+
+**"历史"到什么程度**：不打开 `switch` 位时，bit 只增不减（除非换 ASID/下线/销毁 mm）——保守但正确（多 IPI 几个 CPU，不会漏）。打开 `switch` 位后，切走就清 bit + 本地 flush，集合更精确（IPI 更少），代价是每次切换多一次本地 flush。
+
+**内核线程也算**：kernel 线程借用 `active_mm`，该 mm 的 bit 也会被 set——同样属于"保守"的一部分。
+
 ---
 
 ## 2. 三条核心路径
