@@ -1,0 +1,148 @@
+# openEuler 25.03 TLBi 优化：补丁清单与溯源
+
+> 目的：找到 openEuler 25.03 文档里「TLBi 优化」特性对应的**实际补丁**，给出链接，并把"哪个补丁做什么"对上号。
+> 结论先行：25.03 的 TLBi 优化 = **openEuler-1.0-LTS 的一个 10 补丁系列**（2021-12，v1/v2），核心是 **TLBI_IPI**（Host/Guest 用 IPI 定向替代广播）**+ 关闭 HCR_EL2.FB**（guest TLBI 不强制广播）；动机是 Gitee issue **#I4BLL0**（一个 DIE 部署多台 VM 后 unixbench spawn 性能线性度下降）。
+
+---
+
+## 0. 一张表：25.03 配置 ↔ 补丁
+
+| 25.03 文档要求 | 对应补丁 | 说明 |
+|---|---|---|
+| `CONFIG_ARM64_TLBI_IPI=y` | 03/10 `arm64/tlb: add CONFIG_ARM64_TLBI_IPI` + 05/10 `arm64/configs: enable TLBI_IPI` | 开启 IPI 定向 TLB 失效 |
+| `disable_tlbflush_is=…`（可选） | 04/10 `arm64/tlbi: split disable_tlbflush_is to control flush` | 按 flush 路径（mm/range/page/switch）控制 |
+| `CONFIG_ARM64_KVM_HCR_NOFB=y` | 10/10 `KVM: arm64: Allow vcpus running without HCR_EL2.FB` | 关闭 guest 的 HCR_EL2.FB（Force Broadcast） |
+| `kvm-arm.hcr_nofb=1` | 10/10 同上 | 补丁引入的 cmdline 参数 |
+| （Host 广播关闭的前提） | 01/10 `arm64: mm: Restore mm_cpumask` | 恢复 mm_cpumask 追踪（定向的基础） |
+| （IPI 路径恢复） | 02/10、06/10 | 引导参数 + 恢复 IPI 代码路径 |
+
+---
+
+## 1. 背景：Gitee issue #I4BLL0（动机）
+
+- **标题**：`[openEuler-20.03 SP2] ARM64 一个 DIE 上部署多台虚拟机测试 unixbench spawn 性能下降`
+- **创建**：2021-09-24，成坚（CHENG Jian）— 链接：https://gitee.com/openeuler/kernel/issues/I4BLL0
+- **现象**（原文数据）：一个 DIE 32 核，VM 配置 4U8G，一个 DIE 最多 8 台；VM 越多 unixbench spawn 性能越差：
+
+| 虚拟机数量 | 性能（pct/117/1024） |
+|---|---|
+| 1 | 3000 / 3900 |
+| 2 | 2500 / NA |
+| 8 | 850 / 950 |
+
+- 跨 DIE 配置时下降不严重；32U 配置时反而不下降。
+- **根因方向**：Kunpeng 920 的 128 个物理 CPU 在同一 Inner Shareable 域；KVM 默认给 vCPU 设置 **HCR_EL2.FB**（Force Broadcast），guest 的 TLBI 被广播到全 IS 域——vCPU 绑定物理核时这些广播都是浪费（见 10/10 补丁原文）。
+
+---
+
+## 2. 补丁清单（openEuler-1.0-LTS，v2 系列，2021-12-20）
+
+> 邮件列表线程（v2，10 补丁）：
+> - 首帖（01/10）：https://mailweb.openeuler.org/archives/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
+> - 同线程视图：https://mailweb.openeuler.org/archives/list/kernel@openeuler.org/thread/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
+> - v1 线程首帖（2021-12-17）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/PRQWYN2FT7GNKBK2HAXGA4I6C6CNB6NX/
+
+| # | 补丁标题 | 作者 | 链接（v2） |
+|---|---|---|---|
+| 01/10 | `arm64: mm: Restore mm_cpumask (revert commit 38d96287504a "arm64: mm: kill mm_cpumask usage")` | Takao Indoh | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/ |
+| 02/10 | `arm64: tlb: Add boot parameter to disable TLB flush within the same inner shareable domain` | — | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/XUBD3BU4G4PNWV3JPQ7NUZM254VZ5C2T/ |
+| 03/10 | `arm64/tlb: add CONFIG_ARM64_TLBI_IPI` | — | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BHDNH3QVKBGOUJ4MOA67DJYZJC4WW45M/ |
+| 04/10 | `arm64/tlbi: split disable_tlbflush_is to control flush` | Cheng Jian | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/SY3EQKFQTRMCHLQ2O5H3H2TZRLNHHAIB/ |
+| 05/10 | `arm64/configs: enable TLBI_IPI` | Cheng Jian | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/6VFQGA5IX7Y4BJ4RSPG7VMHSUGILH2DU/ |
+| 06/10 | `arm64/tlb: restore no IPi code` | — | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/L5L6WZXIHJ77Z6GQSUF6PHDHLFSVO3YL/ |
+| 07/10 | （同线程内，未单独抓到索引） | — | 见上方 v2 线程链接 |
+| 08/10 | （同线程内，未单独抓到索引） | — | 见上方 v2 线程链接 |
+| 09/10 | （同线程内，未单独抓到索引） | — | 见上方 v2 线程链接 |
+| 10/10 | `KVM: arm64: Allow vcpus running without HCR_EL2.FB` | Zenghui Yu / Nianyao Tang | https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BR64KVMNXCCU232FQJUZW7GTUNM6BJ76/ |
+
+> 说明：v1 系列（2021-12-17）也有对应消息，例如 01/10 v1：`PRQWYN2FT7GNKBK2HAXGA4I6C6CNB6NX`、04/10 v1：`UI3SN3IGK7L2V4QL6K5P5LNJ6HH7RT3V`、05/10 v1：`QLH7SPGODUUQZT5BXYQ22XQ3PTLK42M3`、10/10 v1：`LYCLGET3Z75WGFLYGXX5WWIRGCKF2C3T`（前缀均为 `https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/`）。
+> 07–09/10 没在 hyperkitty 搜索索引里单独抓到（同线程回复未渲染）；它们属于同一 v2 系列，可在上述线程里看到。
+
+---
+
+## 3. 两个核心补丁细读
+
+### 3.1 04/10 `arm64/tlbi: split disable_tlbflush_is to control flush`（✅ 原文摘录）
+
+补丁说明："Several control bits are added to control different flush path."
+
+| 控制位 | 语义 |
+|---|---|
+| `mm` | `flush_tlb_mm` 用 **tlb invalidation IPI** |
+| `range` | `flush_tlb_range` 用 **tlb invalidation IPI** |
+| `page` | `flush_tlb_page` 用 **tlb invalidation IPI** |
+| `switch` | `switch_mm` 时**不做** `local_flush_tlb_mm` |
+
+内核参数文档（Documentation/admin-guide/kernel-parameters.txt）：
+```
+disable_tlbflush_is= [page,range,switch,]mm
+    [ARM64] Disable using TLB instruction to flush all PE within the same
+    inner shareable domain.
+    range  use tlb invalidation ipi for flush_tlb_range
+    page   use tlb invalidation ipi for flush_tlb_page
+    mm     use tlb invalidation ipi for flush_tlb_mm
+    switch don't local_flush_tlb_mm when switch_mm
+```
+
+### 3.2 10/10 `KVM: arm64: Allow vcpus running without HCR_EL2.FB`（✅ 原文摘录）
+
+- 依据 ARM DDI 0487G.a：设置 **HCR_EL2.FB（Force broadcast）** 位会让 EL1 执行的一组 TLBI/IC 指令在 **Inner Shareable 域内广播**（HCR_EL2.TGE=0 时）；
+- Kunpeng 920 有 **128 个物理 CPU 在同一 IS 域**，vCPU 绑核时这些广播是浪费；
+- 引入新 cmdline 参数 **`kvm-arm.hcr_nofb`**：启动时设置后，所有 vCPU 运行在**不带 HCR_EL2.FB** 的配置下（CONFIG_ARM64_KVM_HCR_NOFB 控制该特性）；
+- 代价/注意（原文）：一般情况（vCPU 被加载到新的物理 CPU 时）**必须把整个 vCPU 上下文失效掉**（"we now have to nuke the whole vcpu context in the general case (when vcpu is loaded on to the new physical CPU)"）——否则新 pCPU 可能残留旧映射。
+
+---
+
+## 4. 25.03 文档 ↔ 补丁的映射（✅ 文档原文）
+
+25.03 文档（TLBi 优化）：
+- 概述："在 HostOS 中关闭 TLBi 指令的全域广播，在 GuestOS 中将 TLB 刷新范围限定在该虚机进程执行过的 CPU 上……降低 TLB 刷新噪声，提升 unixbench 跑分线性度"；
+- 约束：仅 ARM64；`CONFIG_ARM64_TLBI_IPI` + `CONFIG_ARM64_KVM_HCR_NOFB`；启动参数 `kvm-arm.hcr_nofb=1`；
+- 验证：`zcat /proc/config.gz | grep CONFIG_ARM64_TLBI_IPI`、`... CONFIG_ARM64_KVM_HCR_NOFB`、`cat /proc/cmdline` 含 `kvm-arm.hcr_nofb=1`。
+
+链接：https://docs.openeuler.org/zh/docs/25.03/server/performance/tlbi/tlbi-optimization-feature-usage-guide.html
+
+**映射**：
+```
+25.03 TLBi 优化
+├─ HostOS：关闭 TLBi 全域广播
+│    └─ TLBI_IPI（03/10 CONFIG + 04/10 disable_tlbflush_is + 05/10 defconfig + 06/10 IPI code）
+│       └─ 基础：01/10 恢复 mm_cpumask 追踪
+└─ GuestOS：限定刷新范围
+     └─ 10/10 关闭 HCR_EL2.FB（CONFIG_ARM64_KVM_HCR_NOFB + kvm-arm.hcr_nofb=1）
+```
+
+---
+
+## 5. 6.6 内核（OLK-6.6）里的现状
+
+- 25.03 基于 6.6 内核；上述补丁原属 1.0-LTS（4.19），在后续 openEuler 内核里被延续/移植；
+- OLK-6.6 邮件列表有后续修复系列 **`[PATCH OLK-6.6 0/2] Fix TLBI broadcast optimization loss and incorrect dvmbm handling`**（多版本），说明该优化已存在于 6.6 内核并在修问题；
+  链接：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/YAHQJYWXOIGATSWC2IK24YT4AUGUPP43/
+- 想确认 6.6 的精确 commit：可在 openEuler kernel 仓库（atomgit.com/openeuler/kernel / gitee.com/openeuler/kernel）里按 `CONFIG_ARM64_TLBI_IPI`、`CONFIG_ARM64_KVM_HCR_NOFB`、`disable_tlbflush_is` 搜索；或跟踪 issue #I4BLL0 关联的 PR。
+
+---
+
+## 6. 获取补丁的方式
+
+1. **直接点上方 message 链接**（HyperKitty 页面含完整 patch 文本，可复制 `git am` 格式的 diff）；
+2. **同一线程**里汇总了全部 10 个补丁（v2 线程链接见 §2）；v1 线程也有对应消息；
+3. **openEuler kernel 仓库**：`git log --grep="HCR_EL2.FB"` / `--grep="TLBI_IPI"` / 搜 `disable_tlbflush_is`（atomgit/gitee 的 openEuler-1.0-LTS / OLK-6.6 分支）；
+4. **原始 issue**：https://gitee.com/openeuler/kernel/issues/I4BLL0 （含性能数据与讨论）。
+
+---
+
+## 7. 参考链接汇总
+
+- 25.03 文档：https://docs.openeuler.org/zh/docs/25.03/server/performance/tlbi/tlbi-optimization-feature-usage-guide.html
+- Issue #I4BLL0：https://gitee.com/openeuler/kernel/issues/I4BLL0
+- v2 线程首帖（01/10）：https://mailweb.openeuler.org/archives/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
+- v2 线程视图：https://mailweb.openeuler.org/archives/list/kernel@openeuler.org/thread/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
+- v1 线程首帖（01/10）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/PRQWYN2FT7GNKBK2HAXGA4I6C6CNB6NX/
+- 02/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/XUBD3BU4G4PNWV3JPQ7NUZM254VZ5C2T/
+- 03/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BHDNH3QVKBGOUJ4MOA67DJYZJC4WW45M/
+- 04/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/SY3EQKFQTRMCHLQ2O5H3H2TZRLNHHAIB/
+- 05/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/6VFQGA5IX7Y4BJ4RSPG7VMHSUGILH2DU/
+- 06/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/L5L6WZXIHJ77Z6GQSUF6PHDHLFSVO3YL/
+- 10/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BR64KVMNXCCU232FQJUZW7GTUNM6BJ76/
+- OLK-6.6 后续修复系列（0/2）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/YAHQJYWXOIGATSWC2IK24YT4AUGUPP43/

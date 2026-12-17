@@ -57,7 +57,7 @@
 | 项 | 内容 |
 |---|---|
 | **是什么** | 用 **IPI** 通知 `mm_cpumask` 中的目标 CPU 做本地失效，替代"广播 TLBI" |
-| **上库状态** | ✅ **openEuler-only**：openEuler-1.0-LTS 起（约 2021，含 `openeuler_defconfig` 使能）；**不在 upstream**（上游有类似讨论但未以此形式合入） |
+| **上库状态** | ✅ **openEuler-only**：openEuler-1.0-LTS 起（约 2021，含 `openeuler_defconfig` 使能）；**不在 upstream**（上游有类似讨论但未以此形式合入）。10 补丁系列 v2（2021-12-20），补丁清单与链接见 `openeuler-tlbi-2503-patches.md` |
 | **核心流程中的作用** | `flush_tlb_*` 走 IPI 路径；`disable_tlbflush_is=[page,range,switch,]mm` 可控制哪些 flush 用 IPI；是 25.03 TLBi 优化的 host 侧基础 |
 | **互斥/依赖** | 与 **FEAT_TLBID** 是同一"定向"位置的两套机制：硬件支持 TLBID 时优先 TLBID，否则用 IPI（代码层"二选一"，不是冲突）；与 DVMBM 无直接冲突 |
 | **收益** | 广播噪声下降；目标 CPU 少时开销小 |
@@ -67,7 +67,7 @@
 
 | 项 | 内容 |
 |---|---|
-| **是什么** | 通过 HCR_EL2 的 **NOFB（no-force-broadcast）** 控制，让 guest 的 TLBI 不被强制广播；配合 #2 使用 |
+| **是什么** | 关闭 **HCR_EL2.FB（Force Broadcast）** 位（ARM DDI 0487G.a：FB 会让 EL1 的 TLBI/IC 指令在 Inner Shareable 域广播；Kunpeng 920 的 128 核在同一 IS 域），让 guest 的 TLBI 不被强制广播；配合 #2 使用（补丁 10/10 原文） |
 | **上库状态** | ✅ **openEuler 25.03 已发布特性**（文档 + 内核配置 + 启动参数）；**不在 upstream** |
 | **核心流程中的作用** | guest 内部 TLBI → 不强制广播 → 由 guest 的 TLBI_IPI 限定刷新范围（25.03 特性的 Guest 侧） |
 | **互斥/依赖** | **依赖 #2**（配套）；与 TLBID 的关系需核实（⚠️ 硬件支持 TLBID 时可能优先 TLBID） |
@@ -242,7 +242,7 @@ sequenceDiagram
 |---|---|
 | #1 TLBI RANGE | LWN 825747（2020）；`CONFIG_ARM64_TLB_RANGE` 配置页（stable 4.14.326+）；openEuler 补丁 `MB3764NL423DQWR7C2RIEZTKAZVXTRCE` |
 | #2 TLBI_IPI | openEuler-1.0-LTS 补丁（含 defconfig 使能，约 2021）；`disable_tlbflush_is` 参数 |
-| #3 HCR_NOFB | openEuler 25.03 文档（tlbi-optimization-feature-usage-guide） |
+| #3 HCR_NOFB | openEuler 25.03 文档（tlbi-optimization-feature-usage-guide）；补丁 10/10 `KVM: arm64: Allow vcpus running without HCR_EL2.FB`：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BR64KVMNXCCU232FQJUZW7GTUNM6BJ76/ |
 | #4 DVMBM | openEuler-5.10 "Probe and configure DVMBM capability on HiSi CPUs"（2022）；2026 运行时开关补丁（`SZHMFBDT7CFV2UZMQZHC5UDZYH5DOLLC`） |
 | #5 Local-only | OLK-6.6 补丁（2026-10-30，atomgit #10207，含 UnixBench 数据） |
 | #6 Directed stage-2 | OLK-6.6 v4 0/9（2026-12-10）：`HKUMJGBAWVSHBGAUKBTVTL7MQAIW3J2W`；详见 `openeuler-direct-tlbi-kvm.md` |
