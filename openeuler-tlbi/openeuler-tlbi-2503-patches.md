@@ -866,3 +866,15 @@ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long uadd
 - **guest TLBI：不 trap** —— 硬件在 vCPU 的 pCPU 上原生执行，VMID/ASID 隔离；`HCR_EL2.FB` 决定它是"广播全 IS 域"还是"只本地"。
 - **guest 要"定向"**：靠 guest 内核自己的 TLBI_IPI 发虚拟 SGI 让其他 vCPU 各自本地 `tlbi`（vGIC 负责投递 SGI）。
 - **KVM 侧只做**：设/清 `HCR_FB`、vCPU 迁移时 `__kvm_flush_cpu_context` 兜底、以及 stage-2 变更时自己发 VMID TLBI（`vmalls12e1is` 广播，属 Directed Stage-2 的范围）。
+
+### 14.5 延伸：GICv4 / GICv4.1 对 guest IPI（SGI）的支持
+
+TLBI_IPI 在 guest 里要靠 IPI（虚拟 SGI）通知其他 vCPU。GIC 的"直通/直接注入"是**虚拟中断注入路径**的硬件加速，和 host 物理 IPI（SGI 0–15，由 GIC 直接送 CPU、host 内核 `ipi_handler()` 处理）不是一回事。
+
+| GIC 版本 | 直接注入（direct injection）能力 | guest SGI（IPI）路径 |
+|---|---|---|
+| GICv3 | 无（全靠 vGIC 软件 + `ICH_LR<n>_EL2` 列表寄存器） | guest 写 `ICC_SGI1R_EL1` → trap 到 EL2 → `access_gic_sgi()`（sys_regs.c）→ `vgic_v3_dispatch_sgi()`（vgic-mmio-v3.c）逐 vCPU 找目标 → 置 pending + LR 注入 → 需要 maintenance interrupt 维护 |
+| **GICv4.0** | **vLPI 直接注入**（ITS/MSI；需 `vgic_has_its(kvm)`，VFIO 转发的 MSI 映射成 vLPI 后由 GIC 直接投递，见 `vgic-v4.c`） | **没有** vSGI 直接注入：`vgic_v4_enable_vsgis()` 只在 `has_gicv4_1` 时启用 |
+| **GICv4.1** | vLPI 直接注入 + **vSGI 直接注入**（`GICR_VSGIR` / `GICR_VSGIPENDR` 命令寄存器；`GICD_TYPER2.nASSGIcap` 能力、guest 置 `GICD_CTLR.nASSGIreq` 启用，即 "No Active vSGI" 模式） | guest 写 `ICC_SGI1R_EL1` **仍 trap 到 EL2**（`access_gic_sgi → vgic_v3_dispatch_sgi`），但 KVM 对 `irq->hw=true` 的 SGI 不再走 list register：调 `irq_set_irqchip_state(host_irq, PENDING, true)` → GIC 驱动写 `GICR_VSGIR`（`irq-gic-v3-its.c`：`writel_relaxed(vpe->vpe_id, base + GICR_VSGIR)` 并轮询 `GICR_VSGIPENDR.BUSY`）→ **硬件直接向目标 vPE 注入 vSGI**，无 LR/维护中断，硬件只管 pending（不维护 active 状态） |
+
+- KVM 侧对应代码：`vgic_v4_configure_vsgis()` / `vgic_v4_enable_vsgis()` / `vgic_v4_disable_vsgis()`（`arch/arm64/kvm/vgic/vgic-v4.c` L116-206）；`GICD_CTLR.nASSGIreq` 读写协商在 `vgic-mmio-v3.c` L95/L128-140；host 驱动侧 `gic_dist_config()` 在 `GICD_TYPER2_nASSGIcap` 存在时置 `GICD_CTLR_nASSGIreq`（`irq-gic-v3.c` L1192-1195）。
