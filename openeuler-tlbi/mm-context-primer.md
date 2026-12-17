@@ -268,16 +268,21 @@ __cpu_disable()          → clear_tasks_mm_cpumask(cpu)
 
 ### 7.2 IPI 是什么中断？要改中断处理吗？
 
-**不是 LPI**。arm64 Linux 的 IPI 走 **GIC SGI（Software Generated Interrupt，0–15）**，不是 LPI（LPI 是给 MSI/PCIe ITS 用的）。调用链：
+**不是 LPI**。arm64 Linux 的 IPI 走 **GIC SGI（Software Generated Interrupt，0–15）**，不是 LPI（LPI 是给 MSI/PCIe ITS 用的）。调用链（Linux 5.10 / arm64）：
 
 ```
 on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, arg, true)
   → smp_call_function_many(...)            [kernel/smp.c]
-      → arch_send_call_function_ipi_mask() [arm64: smp_cross_call → GIC SGI]
-          → 目标 CPU：handle_IPI(IPI_CALL_FUNC)   [arch/arm64/kernel/smp.c]
-              → generic_smp_call_function_single_interrupt()
-                  → csd->func(csd->info) = ipi_flush_tlb_mm(arg)
-                      → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+      → arch_send_call_function_ipi_mask() [arch/arm64/kernel/smp.c]
+          → smp_cross_call(mask, IPI_CALL_FUNC)
+              → irq_desc->irq_data.chip->ipi_send_mask = gic_ipi_send_mask()  [drivers/irqchip/irq-gic-v3.c]
+                  → gic_send_sgi() 写 ICC_SGI1R_EL1（GICv3 发 SGI）
+  → 目标 CPU：ipi_handler() → do_handle_IPI(IPI_CALL_FUNC)   [arch/arm64/kernel/smp.c]
+      → generic_smp_call_function_interrupt()
+          → flush_smp_call_function_queue(): llist_del_all(&per_cpu(call_single_queue, cpu))
+              → csd->func(csd->info) = ipi_flush_tlb_mm(arg)
+                  → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+              → csd_unlock(csd)  ← 通知发送方完成
 ```
 
 **要不要改中断处理？不需要——只挂回调，不改调用链本身**：
@@ -298,6 +303,166 @@ on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, arg, true)
 | KVM stage-2（VMID） | ❌ 不在本系列 | 仍广播 | Directed Stage-2（v4 未合并） |
 
 详见 `openeuler-tlbi-2503-patches.md` §12。
+
+### 7.4 源码级：`on_each_cpu_mask` 怎样真正在目标 CPU 上执行（5.10 / arm64）
+
+**先回答三个疑问**：
+
+1. **不是没发 IPI**：发送方只对本机执行 `func(info)`；**远端 CPU 确实收到 GIC SGI**，在各自硬中断上下文里跑到回调。
+2. **也不是"直接遍历所有 CPU 调用 `ipi_flush`"**：发送方的 `for_each_cpu` 循环只是**往每个目标 CPU 的 `call_single_queue` 链表里放 csd**，然后一次 `gic_ipi_send_mask()` 发 SGI。`func` 本体由目标 CPU 自己执行。
+3. **"马上执行"不保证瞬时**：SGI 是异步中断——目标 CPU 若在关中断/高优先级中断里，会晚一点响应；但 `wait=true` 时发送方会在 `csd_lock_wait()` 自旋**等到目标 CPU 执行完并 `csd_unlock` 后才返回**（完成语义，不是"立刻执行"语义）。
+
+#### 发送侧（调用 `on_each_cpu_mask` 的 CPU）
+
+`kernel/smp.c`：
+
+```c
+void on_each_cpu_mask(const struct cpumask *mask, smp_call_func_t func,
+			void *info, bool wait)
+{
+	int cpu = get_cpu();
+
+	smp_call_function_many(mask, func, info, wait);   // ① 远端 CPU：填 csd + 发 IPI
+	if (cpumask_test_cpu(cpu, mask)) {                // ② 本机在 mask 里？直接本地跑
+		unsigned long flags;
+		local_irq_save(flags);
+		func(info);                               //    直接调，不走 IPI
+		local_irq_restore(flags);
+	}
+	put_cpu();
+}
+```
+
+`smp_call_function_many_cond()`（核心）：
+
+```c
+for_each_cpu(cpu, cfd->cpumask) {                     // 循环目标 CPU（不含本机）
+	call_single_data_t *csd = per_cpu_ptr(cfd->csd, cpu);
+	...
+	csd_lock(csd);
+	if (wait)
+		csd->flags |= CSD_TYPE_SYNC;              // wait → SYNC 类型
+	csd->func = func;                             // 回调 = ipi_flush_tlb_mm
+	csd->info = info;                             // 参数 = mm
+	if (llist_add(&csd->llist, &per_cpu(call_single_queue, cpu)))
+		__cpumask_set_cpu(cpu, cfd->cpumask_ipi); // 队列从空→非空才需要发 IPI
+}
+arch_send_call_function_ipi_mask(cfd->cpumask_ipi);   // ③ 发 SGI（所有需要敲的 CPU 一次发）
+
+if (wait) {                                           // ④ 自旋等每个目标 CPU 完成
+	for_each_cpu(cpu, cfd->cpumask)
+		csd_lock_wait(per_cpu_ptr(cfd->csd, cpu));    // 等 csd->flags 的 LOCK 被清
+}
+```
+
+**要点**：
+- `csd->func` / `csd->info` 是**写在内存里的**，目标 CPU 收到 IPI 后去 `per_cpu(call_single_queue, cpu)` 链表里取；
+- `llist_add` 返回 true = 之前队列为空 → 才把该 CPU 加进 `cpumask_ipi` 发 IPI；已有排队说明 CPU 迟早会处理，不重复敲；
+- `wait=true` 时 `csd_lock_wait()` 是 `smp_cond_load_acquire(&csd->flags, !(VAL & CSD_FLAG_LOCK))` + `cpu_relax()` 自旋。
+
+**发 SGI 的硬件层**：
+
+```c
+// arch/arm64/kernel/smp.c
+void arch_send_call_function_ipi_mask(const struct cpumask *mask)
+{
+	smp_cross_call(mask, IPI_CALL_FUNC);
+}
+static void smp_cross_call(const struct cpumask *target, unsigned int ipinr)
+{
+	trace_ipi_raise(target, ipi_types[ipinr]);
+	__ipi_send_mask(ipi_desc[ipinr], target);   // → irq_chip->ipi_send_mask
+}
+
+// drivers/irqchip/irq-gic-v3.c
+static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
+{
+	wmb();                                       // 先让内存写入对其他 CPU 可见
+	for_each_cpu(cpu, mask) {
+		u64 cluster_id = MPIDR_TO_SGI_CLUSTER_ID(cpu_logical_map(cpu));
+		tlist = gic_compute_target_list(&cpu, mask, cluster_id);
+		gic_send_sgi(cluster_id, tlist, d->hwirq);   // 写 ICC_SGI1R_EL1
+	}
+	isb();                                       // 确保 SGI 写完才继续
+}
+```
+
+#### 接收侧（目标 CPU）——IPI 中断处理函数在哪
+
+`arch/arm64/kernel/smp.c`：
+
+```c
+// GIC 驱动初始化时：set_smp_ipi_range(base_sgi, 8)      [irq-gic-v3.c: gic_smp_init]
+// 为每个 SGI 注册 percpu 中断：
+request_percpu_irq(ipi_base + i, ipi_handler, "IPI", &cpu_number);
+
+static irqreturn_t ipi_handler(int irq, void *data)   // ← 硬件 IPI 中断入口
+{
+	do_handle_IPI(irq - ipi_irq_base);
+	return IRQ_HANDLED;
+}
+
+static void do_handle_IPI(int ipinr)                  // ← switch 分发
+{
+	switch (ipinr) {
+	case IPI_CALL_FUNC:
+		generic_smp_call_function_interrupt();    // = generic_smp_call_function_single_interrupt()
+		break;
+	...
+	}
+}
+```
+
+`kernel/smp.c`：
+
+```c
+void generic_smp_call_function_single_interrupt(void)
+{
+	flush_smp_call_function_queue(true);
+}
+
+static void flush_smp_call_function_queue(bool warn_cpu_offline)
+{
+	head = this_cpu_ptr(&call_single_queue);
+	entry = llist_del_all(head);                     // 把本 CPU 的队列全取走
+	...
+	llist_for_each_entry_safe(csd, csd_next, entry, llist) {
+		if (CSD_TYPE(csd) == CSD_TYPE_SYNC) {
+			smp_call_func_t func = csd->func;
+			void *info = csd->info;
+			csd_lock_record(csd);
+			func(info);                              // ★ 真正执行：ipi_flush_tlb_mm(mm)
+			csd_unlock(csd);                         // ★ 放行发送方的 csd_lock_wait
+			csd_lock_record(NULL);
+		}
+		...
+	}
+}
+```
+
+**结论**：中断处理函数本体就在 `arch/arm64/kernel/smp.c` 的 `ipi_handler() → do_handle_IPI()`；`generic_smp_call_function_single_interrupt()`（`flush_smp_call_function_queue()`）负责从 per-cpu 队列取 `csd` 并调 `csd->func`。25.03 补丁**不改这些函数**，只是把自己的 `ipi_flush_tlb_*` 塞进 `csd->func` 里。
+
+#### 时序图
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as 发送 CPU（跑 flush_tlb_mm 的 CPU）
+  participant Q as per-cpu call_single_queue（每个目标 CPU 一份）
+  participant G as GICv3（SGI 分发）
+  participant B as 目标 CPU B（中断上下文）
+  A->>A: on_each_cpu_mask(mask, ipi_flush_tlb_mm, mm, true)
+  alt 本机 A 在 mask 中
+    A->>A: local_irq_save + 直接调 ipi_flush_tlb_mm(mm)
+  end
+  A->>Q: 对每个目标 CPU：填 csd(func/info, CSD_TYPE_SYNC)，llist_add 入队
+  A->>G: arch_send_call_function_ipi_mask → smp_cross_call → gic_ipi_send_mask
+  G->>B: 写 ICC_SGI1R_EL1 → SGI 投递到目标 CPU
+  Note over B: 目标 CPU 开中断时进入 ipi_handler() → do_handle_IPI(IPI_CALL_FUNC)
+  B->>B: flush_smp_call_function_queue：llist_del_all + 调 csd->func → local_flush_tlb_mm → __tlbi(aside1)
+  B->>A: csd_unlock（smp_store_release 清 LOCK）
+  A->>A: csd_lock_wait 自旋观察到 LOCK 清零 → 返回
+```
 
 ---
 

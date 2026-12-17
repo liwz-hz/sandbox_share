@@ -673,7 +673,7 @@ flowchart TB
 | 06/10 | `tlbflush.c`、`tlbflush.h`、`kernel/Makefile` |
 | 10/10 | `arch/arm64/include/asm/kvm_emulate.h`、`virt/kvm/arm/arm.c` |
 
-**全系列都没有碰**：`arch/arm64/kernel/smp.c` 里的 `handle_IPI()`、`arch_send_call_function_ipi_mask()`、`smp_cross_call()`，也没有任何 GIC / 中断号相关改动。
+**全系列都没有碰**：`arch/arm64/kernel/smp.c` 里的 IPI 处理函数（5.10 里是 `ipi_handler()` → `do_handle_IPI()`，新内核叫 `handle_IPI()`）、`arch_send_call_function_ipi_mask()`、`smp_cross_call()`，也没有任何 GIC / 中断号相关改动。
 
 `smp.c` 在 01/10 和 03/10 里被改，只是 `secondary_start_kernel()` / `__cpu_disable()` 中的 `mm_cpumask` 维护（03/10 只是给它套 `#ifdef`）。
 
@@ -682,14 +682,18 @@ flowchart TB
 ```
 on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, mm, true)
   → smp_call_function_many()                     ← 现成通用框架
-      → arch_send_call_function_ipi_mask()       ← 现成 arm64 SGI 发送
-          → handle_IPI(IPI_CALL_FUNC)            ← 现成中断处理（未改）
-              → generic_smp_call_function_single_interrupt()
-                  → csd->func(csd->info) = ipi_flush_tlb_mm(mm)   ← 本系列新增的回调
-                      → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+      → arch_send_call_function_ipi_mask()       ← 现成 arm64 SGI 发送（smp_cross_call → gic_ipi_send_mask → ICC_SGI1R_EL1）
+  → 目标 CPU：ipi_handler() → do_handle_IPI(IPI_CALL_FUNC)   ← 现成中断处理（未改）
+      → generic_smp_call_function_interrupt()
+          → flush_smp_call_function_queue(): llist_del_all(per_cpu call_single_queue)
+              → csd->func(csd->info) = ipi_flush_tlb_mm(mm)   ← 本系列新增的回调
+                  → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+              → csd_unlock(csd)（放行发送方的 csd_lock_wait）
 ```
 
-所以准确说法是：**复用现有的 IPI 中断处理调用链（SGI + `IPI_CALL_FUNC` + `generic_smp_call_function_single_interrupt`），只挂了一个新回调**；不改中断控制器、不改 `handle_IPI`、不加中断号。回调运行在目标 CPU 的硬中断上下文（关中断）。
+所以准确说法是：**复用现有的 IPI 中断处理调用链（SGI + `IPI_CALL_FUNC` + `generic_smp_call_function_single_interrupt`），只挂了一个新回调**；不改中断控制器、不改 IPI 处理函数、不加中断号。回调运行在目标 CPU 的硬中断上下文（关中断）。
+
+**完整源码级讲解**（`on_each_cpu_mask` 的发送侧/接收侧代码、`csd_lock_wait` 如何等目标 CPU 完成、SGI 如何经 GICv3 `ICC_SGI1R_EL1` 发出）见 `mm-context-primer.md` §7.4。
 
 ### 12.2 优化范围 = Host 进程 TLB + Guest vCPU 两侧
 
