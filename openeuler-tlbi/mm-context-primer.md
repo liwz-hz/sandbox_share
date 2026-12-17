@@ -145,7 +145,98 @@ flowchart TB
 
 ---
 
-## 6. 参考
+## 6. 场景驱动：主要代码路径（不逐行）
+
+> 每个场景只给**主路径**（函数链）和**关键点**，不贴源码。
+
+### 场景 1：进程 A 切到进程 B（上下文切换）
+
+```
+调度器 → context_switch() → switch_mm(A, B, tsk)
+  → __switch_mm(B) → check_and_switch_context(B, cpu)
+       ├─ 快路径（ASID 有效）→ cpu_switch_mm(B->pgd, B) 写 TTBR0
+       │      └─ [01/10] cpumask_set_cpu(cpu, mm_cpumask(B))   ← 登记"本 CPU 跑过 B"
+       └─ 慢路径（需新 ASID）→ new_context(B, cpu) 分配 ASID
+              └─ [01/10] cpumask_clear(mm_cpumask(B))          ← 旧 ASID 作废，集合清空
+  → [02/10 + 04/10，switch 位打开时] 切走 A：
+         cpumask_clear_cpu(cpu, mm_cpumask(A))
+         local_flush_tlb_mm(A)    ← 本 CPU 不再留 A 的 TLB 项（本地 non-IS 失效）
+```
+
+**关键点**：
+- 有 ASID → 切到 B **不需要刷 B 的 TLB**（换 TTBR0 即可）；
+- `switch` 位打开才做"切走 A 的清理 + 本地 flush"——让 `mm_cpumask(A)` 精确（以后刷 A 不再 IPI 这个 CPU）；不开则保守保留（以后刷 A 仍会 IPI 它，但结果正确）。
+
+### 场景 2：host 进程 munmap 释放一段内存
+
+```
+munmap() → ... → tlb_finish_mmu() → flush_tlb_mm_range() → flush_tlb_mm() / __flush_tlb_range()
+  → test_tlbi_ipi_mm()/range()
+      ├─ false（默认）→ __flush_tlb_mm → __tlbi(aside1is)         ← 广播整个 IS 域
+      └─ true → on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, mm, true)
+                  → 目标 CPU：local_flush_tlb_mm → __tlbi(aside1, ASID(mm)) + dsb
+```
+
+**关键点**：
+- 目标集合 = `mm_cpumask(mm)`（跑过这个 host mm 的物理 CPU）；
+- `true` = 等所有 IPI 完成再返回（页表释放前必须完成）；
+- `flush_tlb_mm` 的 `aside1/aside1is` 按 **ASID** 失效——所以只会失效这个地址空间的项。
+
+### 场景 3：ASID 回绕 / 换新 ASID
+
+```
+check_and_switch_context → asid_gen 不匹配 → new_context(mm, cpu)
+  → 找空闲 ASID；找不到 → generation++ → 全局刷新 + 重置 asid_map
+  → [01/10] cpumask_clear(mm_cpumask(mm))
+```
+
+**关键点**：换新 ASID 后旧 ASID 的 TLB 项作废 → `mm_cpumask` 清空、重新积累。
+
+### 场景 4：guest 内进程 munmap（VM 内）
+
+```
+guest 内核 flush_tlb_*（与 host 同一份代码，但 guest 的 mm_cpumask = vCPU 集合）
+  ├─ guest 开了 TLBI_IPI → guest IPI（SGI）到其他 vCPU → 每个 vCPU 本地 __tlbi(aside1)
+  └─ guest 没开 → 广播型 TLBI（aside1is 等）：
+         FB=1（默认）→ 硬件在 IS 域广播 → 打搅全 host CPU
+         FB=0（kvm-arm.hcr_nofb=1）→ 只本地失效 → 其他 vCPU 漏刷（必须配 TLBI_IPI）
+```
+
+**关键点**：HCR_EL2.FB 只影响 guest EL1；guest 的"定向"靠 guest 自己的 TLBI_IPI（SGI 到 vCPU）。
+
+### 场景 5：vCPU 迁到另一个物理 CPU
+
+```
+kvm_arch_vcpu_load(vcpu, cpu)
+  ├─ *last_ran != vcpu->vcpu_id → __kvm_flush_cpu_context（原有路径：同 pCPU 换 vCPU）
+  └─ [10/10] kvm_hcr_nofb && vcpu->pre_pcpu != cpu && !flushed → __kvm_flush_cpu_context
+```
+
+**关键点**：FB 关了后 guest TLBI 不广播；vCPU 换 pCPU 若不清上下文，新 pCPU 可能留旧翻译 → 兜底 nuke。
+
+### 场景 6：CPU 热插拔
+
+```
+secondary_start_kernel() → cpumask_set_cpu(cpu, mm_cpumask(mm))
+__cpu_disable()          → clear_tasks_mm_cpumask(cpu)
+```
+
+**关键点**：新上线的 CPU 要登记进 mm_cpumask（否则以后 IPI 漏它）；下线 CPU 要从所有 mm 的 mask 里清掉。
+
+### 一张表：场景 → 主要路径 → 关键函数
+
+| 场景 | 主路径 | 关键函数/文件 |
+|---|---|---|
+| 进程切换 | switch_mm → __switch_mm → check_and_switch_context → cpu_switch_mm | `mmu_context.h`、`context.c` |
+| 改页表 TLB 失效 | flush_tlb_* → test_tlbi_ipi_* → on_each_cpu_mask → ipi_flush_* → local_flush_* | `tlbflush.c`、`tlbflush.h` |
+| ASID 回绕 | new_context → cpumask_clear | `context.c` |
+| guest 内失效 | guest flush_tlb_* → guest IPI(SGI) / FB 控制 | guest 内核 + `kvm_emulate.h` |
+| vCPU 迁移 | kvm_arch_vcpu_load → __kvm_flush_cpu_context | `virt/kvm/arm/arm.c` |
+| CPU 热插拔 | secondary_start_kernel / __cpu_disable | `kernel/smp.c` |
+
+---
+
+## 7. 参考
 
 - 补丁 01/10（mm_cpumask 恢复）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
 - 补丁 02/10（boot param + 实现）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/XUBD3BU4G4PNWV3JPQ7NUZM254VZ5C2T/
