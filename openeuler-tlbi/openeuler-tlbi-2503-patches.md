@@ -808,3 +808,25 @@ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long uadd
 | `kvm-arm.hcr_nofb` 参数 | 仍在：`arch/arm64/kvm/arm.c` `early_param("kvm-arm.hcr_nofb", early_hcr_nofb_cfg)`；`kvm_emulate.h` 的 `vcpu_reset_hcr()` 里 `if (unlikely(kvm_hcr_nofb)) vcpu->arch.hcr_el2 &= ~HCR_FB;`；`kvm_arch_vcpu_load()` 里 `if (unlikely(kvm_hcr_nofb) && vcpu->pre_pcpu != cpu && !flushed) kvm_call_hyp(__kvm_flush_cpu_context, mmu);` |
 
 **回答"当前这个优化有没有开 switch"**：**没有**——25.03 的最终实现没有 `switch` 位/开关；`switch` 只存在于 1.0-LTS 的 v2 系列和 6.6 上最初移植的 `ebfca9b4d3` 中，被 `056f91a0c5` 整体删除。25.03 默认 defconfig 里 `CONFIG_ARM64_TLBI_IPI` / `CONFIG_ARM64_KVM_HCR_NOFB` 也都没开，需要按 25.03 文档手动开启 + 加 `kvm-arm.hcr_nofb=1`。
+
+### 13.4 没有 `switch` 的代价：`mm_cpumask` 单调增长，以及 IPI vs TLBI IS 的交叉点
+
+没有 `switch` 位后，`mm_cpumask` 运行时**只 `cpumask_set_cpu` 不 `cpumask_clear_cpu`**（`new_context()`、`switch_mm()`、`__cpu_disable()` 里的清位都删了）。后果：
+
+1. **per-mm 累积进程内所有线程的调度历史**：`mm_cpumask` 属于 mm（整个进程），不是线程；QEMU 的 IO 线程、创建/迁移阶段的任意线程只要在某物理 CPU 上跑过，bit 就留下。长期运行/多线程进程最终会在很多 CPU 上留位，趋近 `cpumask_full`。
+2. **`cpumask_full` 时回退广播，不会比基线差**：
+   ```c
+   if (unlikely(cpumask_full(mm_cpumask(mm)))) {
+       flush_tlb_mm_nosync(mm);   // aside1is 广播 = 原来的 TLBI IS
+       dsb(ish);
+   } else {
+       on_each_cpu_mask(mm_cpumask(mm), local_flush_tlb_mm, mm, 1);
+   }
+   ```
+   满 mask 时走的是 `aside1is` 广播，**和没开优化时的指令路径相同**（多一个 `cpumask_full` 判断），不会变成"IPI 打全机"。
+3. **但在"大而不满"的区间（如 128 核里 mask 有 100 个），IPI 确实可能不如 TLBI IS**：
+   - IPI 路径成本 ≈ O(k)（k = 目标 CPU 数）：发起方对 k 个 per-CPU `csd` 缓存行写/读（cache line bouncing）、发 k 个 SGI、k 个目标 CPU 各进一次 `ipi_handler` + `dsb(nshst)+aside1+dsb(nsh)` + `csd_unlock`，发起方还要 `csd_lock_wait` 等 k 个完成；
+   - 广播 TLBI IS：发起方一条 `aside1is`，由互连/硬件扩散到整个 IS 域（所有 CPU 都要处理，包括无关 CPU），没有 csd 内存流量和 IPI 中断开销；
+   - 交叉点：k 小（1~几个 CPU，如绑核 vCPU）→ IPI 明显优；k 大 → 广播优。**25.03 代码只判断 `cpumask_full`，没有按 `cpumask_weight` 阈值回退**，所以"大而不满"的窗口里 IPI 可能比广播更贵；而且因为从不 clear，mask 一旦沾满很多 CPU 就基本永久失去优化收益（直到 mm 销毁）。
+4. **为什么 25.03 还这么改**：修复对应的 bug 是 Gitee **#IBU2Y1**（"百虚机并发，基础性能线性度>80%需求未达标"，Kunpeng 920，120 VM unixbench 线性度仅 ~48–55%，commit `056f91a0c5` "fix the problem of incorrect TLB flashing"，Fixes `ebfca9b4d3c1`）。原 `switch` 位版每次上下文切换都做 `local_flush_tlb_mm(prev)` + 清位，热路径开销/正确性风险导致回退；25.03 选择"只 set + 满则回退广播"以换稳定与性能。这也解释了 Kconfig 标 `EXPERIMENTAL` 及 "learning and debugging only" 的提示。
+5. **若要继续改进**（25.03 未做）：按权重阈值选择（`cpumask_weight(mm_cpumask(mm)) >= 某个比例 * num_online_cpus()` 时广播）；或恢复安全版的 `new_context()`/ASID 回收清位、或修好 ordering 后重新引入可选的 `switch` 收缩；或在绑核 vCPU 场景下用更小粒度的跟踪。
