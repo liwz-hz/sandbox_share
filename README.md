@@ -21,6 +21,7 @@
 | [openeuler-tlbi/openeuler-direct-tlbi-kvm.md](openeuler-tlbi/openeuler-direct-tlbi-kvm.md) | **Direct TLBI 专题（未合并补丁系列）**：KVM arm64 `Directed stage-2 TLB invalidation`（OLK-6.6 v4）——不广播 VMID TLBI、只 kick 本 VM vCPU、重入前本地失效；机制细节、上下文流程、v1→v4 演进、VFIO/Realm/pinned 排除项与风险评估（明确区别于 25.03 已发布特性与 FEAT_TLBID） |
 | [openeuler-tlbi/openeuler-tlbi-2503-patches.md](openeuler-tlbi/openeuler-tlbi-2503-patches.md) | **25.03 TLBi 优化补丁清单与溯源**：openEuler-1.0-LTS 10 补丁系列（2021-12，v1/v2）逐条链接；Gitee issue #I4BLL0 动机数据；`disable_tlbflush_is` 与 `HCR_EL2.FB`（kvm-arm.hcr_nofb）两项核心补丁细读；25.03 配置 ↔ 补丁映射；OLK-6.6 后续修复线索；§8 代码导读、§10 流程图、§11 核心路径 |
 | [openeuler-tlbi/mm-context-primer.md](openeuler-tlbi/mm-context-primer.md) | **arm64 mm/context 前置知识**：ASID/TTBR0/switch_mm/context.c ASID 分配器/mm_cpumask 从零讲起；上下文切换、TLB 失效、mm_cpumask 三条核心路径（Mermaid 图）；补丁改动逐条映射；常见误区 |
+| [openeuler-tlbi/host-s1-tlbi-scenarios.md](openeuler-tlbi/host-s1-tlbi-scenarios.md) | **Host EL1 stage-1 TLBI 主流场景与代码路径**：释放（munmap/exit/MADV_DONTNEED/truncate）、改权限（mprotect/userfaultfd WP/NUMA/clear_refs）、迁移（fork COW/mremap）、rmap（回收/迁移/KSM/writeback/THP）、ASID 回绕；mmu_gather→tlb_finish_mmu→arm64 tlb_flush 主干；25.03 哪些走 IPI 哪些仍广播（range 仍广播） |
 
 ## 核心结论速览
 
