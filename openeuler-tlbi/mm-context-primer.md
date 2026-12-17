@@ -255,7 +255,7 @@ __cpu_disable()          → clear_tasks_mm_cpumask(cpu)
 
 ## 7. 补充问答：`mm_cpumask` 清理时机 & IPI 中断路径
 
-### 8.1 `mm_cpumask` 什么时候清？
+### 7.1 `mm_cpumask` 什么时候清？
 
 | 时机 | 代码 | 清什么 |
 |---|---|---|
@@ -266,7 +266,7 @@ __cpu_disable()          → clear_tasks_mm_cpumask(cpu)
 
 **注意**：不打开 `switch` 位时，切走**不清**——bit 只增不减（保守超集，多 IPI 几个 CPU，不会漏）。
 
-### 8.2 IPI 是什么中断？要改中断处理吗？
+### 7.2 IPI 是什么中断？要改中断处理吗？
 
 **不是 LPI**。arm64 Linux 的 IPI 走 **GIC SGI（Software Generated Interrupt，0–15）**，不是 LPI（LPI 是给 MSI/PCIe ITS 用的）。调用链：
 
@@ -280,13 +280,24 @@ on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, arg, true)
                       → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
 ```
 
-**要不要适配？不需要新增中断处理**：
+**要不要改中断处理？不需要——只挂回调，不改调用链本身**：
 - 复用现有 `smp_call_function_many` / `IPI_CALL_FUNC` 通用机制（`on_each_cpu_mask` 就是它的封装）；
 - 新代码只是"回调函数"（`ipi_flush_tlb_mm/page_nosync/range`），在目标 CPU 的硬中断上下文里执行（关中断）；
-- 不需要新中断号、不动 GIC、不动 `handle_IPI`；
+- 不新增中断号、不动 GIC、不改 `handle_IPI` / `arch_send_call_function_ipi_mask` / `smp_cross_call`（核对整组补丁的 `diff --git`：`smp.c` 只改了 `mm_cpumask` 维护，没碰 `handle_IPI`）；
 - guest 侧同理：guest 的 IPI 是虚拟 SGI（KVM VGIC 注入），guest 的 `handle_IPI` 走的还是同一套代码。
 
 **`true` 的含义**：`on_each_cpu_mask(..., true)` 会等所有目标 CPU 执行完回调才返回（completion）——保证页表释放前 shootdown 已完成。
+
+### 7.3 这个系列同时优化了 Host 进程和 Guest vCPU 两侧
+
+| 半边 | 补丁 | 代码层 | 控制开关 |
+|---|---|---|---|
+| Host 进程 TLB（含 QEMU host mm）定向 shootdown | 01–06/10 | 通用内核 `arch/arm64/{kernel/tlbflush.c,mm/context.c,include/asm/tlbflush.h,mmu_context.h}` | host `CONFIG_ARM64_TLBI_IPI` + host cmdline `disable_tlbflush_is` |
+| Guest vCPU 禁广播（不再打搅全 host CPU） | 10/10 | KVM 专属 `kvm_emulate.h` + `virt/kvm/arm/arm.c` | host `CONFIG_ARM64_KVM_HCR_NOFB` + `kvm-arm.hcr_nofb=1` |
+| Guest 内定向（vCPU 间） | 复用 TLBI_IPI 代码 | guest 内核自己的 `tlbflush.c`（`mm_cpumask` = vCPU 集合） | guest `CONFIG_ARM64_TLBI_IPI` + guest cmdline |
+| KVM stage-2（VMID） | ❌ 不在本系列 | 仍广播 | Directed Stage-2（v4 未合并） |
+
+详见 `openeuler-tlbi-2503-patches.md` §12。
 
 ---
 

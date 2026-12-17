@@ -655,3 +655,75 @@ flowchart TB
   D --> H["返回"]
   G --> H
 ```
+
+---
+
+## 12. 两个关键澄清
+
+### 12.1 改 IPI 中断处理函数了吗？——没有，只是插了回调
+
+核对 v2 系列各补丁 `diff --git` 涉及的文件：
+
+| 补丁 | 涉及文件 |
+|---|---|
+| 01/10 | `arch/arm64/kernel/smp.c`、`arch/arm64/mm/context.c` |
+| 02/10 | `arch/arm64/kernel/tlbflush.c`、`include/asm/tlbflush.h`、`include/asm/mmu_context.h`、`kernel/Makefile`、`Documentation/.../kernel-parameters.txt` |
+| 03/10 | `arch/arm64/Kconfig`、`mmu_context.h`、`smp.c`、`tlbflush.c`、`context.c`（只加 `#ifdef CONFIG_ARM64_TLBI_IPI`） |
+| 04/10 | `tlbflush.c`、`include/asm/tlbflush.h`、`mmu_context.h`、`kernel-parameters.txt` |
+| 06/10 | `tlbflush.c`、`tlbflush.h`、`kernel/Makefile` |
+| 10/10 | `arch/arm64/include/asm/kvm_emulate.h`、`virt/kvm/arm/arm.c` |
+
+**全系列都没有碰**：`arch/arm64/kernel/smp.c` 里的 `handle_IPI()`、`arch_send_call_function_ipi_mask()`、`smp_cross_call()`，也没有任何 GIC / 中断号相关改动。
+
+`smp.c` 在 01/10 和 03/10 里被改，只是 `secondary_start_kernel()` / `__cpu_disable()` 中的 `mm_cpumask` 维护（03/10 只是给它套 `#ifdef`）。
+
+真正新增的 `ipi_flush_tlb_mm / ipi_flush_tlb_page_nosync / ipi_flush_tlb_range` 只是作为 `smp_call_function_many()` 的 `csd->func` **回调**，在**已有的** `IPI_CALL_FUNC` 处理路径里执行：
+
+```
+on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, mm, true)
+  → smp_call_function_many()                     ← 现成通用框架
+      → arch_send_call_function_ipi_mask()       ← 现成 arm64 SGI 发送
+          → handle_IPI(IPI_CALL_FUNC)            ← 现成中断处理（未改）
+              → generic_smp_call_function_single_interrupt()
+                  → csd->func(csd->info) = ipi_flush_tlb_mm(mm)   ← 本系列新增的回调
+                      → local_flush_tlb_mm(mm) → __tlbi(aside1) + dsb
+```
+
+所以准确说法是：**复用现有的 IPI 中断处理调用链（SGI + `IPI_CALL_FUNC` + `generic_smp_call_function_single_interrupt`），只挂了一个新回调**；不改中断控制器、不改 `handle_IPI`、不加中断号。回调运行在目标 CPU 的硬中断上下文（关中断）。
+
+### 12.2 优化范围 = Host 进程 TLB + Guest vCPU 两侧
+
+是的，这个系列同时包含两半，但**不是同一层代码**：
+
+| 半边 | 补丁 | 代码位置 | 影响对象 | 控制开关 |
+|---|---|---|---|---|
+| **Host 进程 TLB 定向失效** | 01–06/10 | `arch/arm64/kernel/tlbflush.c`、`include/asm/tlbflush.h`、`mmu_context.h`、`smp.c`、`context.c`（**通用内核核心**） | host 上所有进程（含 QEMU 的 host 用户态 mm）的 `flush_tlb_mm/page/range` 与 `switch_mm` | host 内核 `CONFIG_ARM64_TLBI_IPI` + host cmdline `disable_tlbflush_is=...` |
+| **Guest vCPU 禁广播** | 10/10 | `arch/arm64/include/asm/kvm_emulate.h`、`virt/kvm/arm/arm.c`（**KVM 专属**） | guest EL1 的 TLBI/IC：清 `HCR_EL2.FB` 后不再在 IS 域广播；vCPU 换 pCPU 时 `__kvm_flush_cpu_context` 兜底 | host 内核 `CONFIG_ARM64_KVM_HCR_NOFB` + host cmdline `kvm-arm.hcr_nofb=1` |
+| （guest 内定向） | 复用同一份 TLBI_IPI 代码 | guest 内核自己的 `tlbflush.c` | guest 内的 `mm_cpumask` = vCPU 集合，guest IPI = 虚拟 SGI | guest 内核 `CONFIG_ARM64_TLBI_IPI` + guest cmdline `disable_tlbflush_is=...` |
+| KVM stage-2 | ❌ 不在本系列 | `__kvm_tlb_flush_vmid*` → `__tlbi(vmalls12e1is)` 仍广播 | — | Directed Stage-2 TLBI（v4 未合并） |
+
+**一句话**：
+
+- **`disable_tlbflush_is` + TLBI_IPI**（01–06）是**通用内核能力**：host 进程的 TLB shootdown 从"全 IS 域广播"变成"IPI 到 `mm_cpumask(mm)` + 本地失效"；guest 内核用同一套代码做 vCPU 间的定向失效（SGI）。
+- **`kvm-arm.hcr_nofb` + 清 `HCR_EL2.FB`**（10）是 **KVM 侧专属**：让 guest 的广播型 TLBI 不再打到全 host CPU，配合 guest 自己的 TLBI_IPI 完成定向；代价是 vCPU 迁移到新 pCPU 时要 nuke 整个 vCPU 上下文。
+- **KVM stage-2（VMID）不在其中**。
+
+```mermaid
+flowchart TB
+  subgraph S1["① Host 进程 TLB 优化（01–06/10，通用内核）"]
+    H1["host 进程 munmap/mprotect"] --> H2["flush_tlb_* → test_tlbi_ipi_*"]
+    H2 --> H3["on_each_cpu_mask(mm_cpumask(mm), ipi_flush_*, arg, true)"]
+    H3 --> H4["目标物理 CPU：local __tlbi(aside1) 本地失效"]
+    H5["switch_mm + switch 位"] --> H6["清 mm_cpumask 本 CPU 位 + local_flush_tlb_mm"]
+  end
+  subgraph S2["② Guest vCPU 优化（10/10 KVM 专属 + guest 内核 TLBI_IPI）"]
+    G1["kvm-arm.hcr_nofb=1"] --> G2["vcpu_reset_hcr: 清 HCR_EL2.FB"]
+    G2 --> G3["guest EL1 广播型 TLBI 不再打到全 host"]
+    G4["guest 内核 TLBI_IPI"] --> G5["guest IPI(SGI) 到 guest mm_cpumask 的 vCPU"]
+    G5 --> G6["各 vCPU 本地 __tlbi"]
+    G2 --> G7["vCPU 换 pCPU → kvm_arch_vcpu_load → __kvm_flush_cpu_context 兜底"]
+  end
+  subgraph S3["③ KVM stage-2（未覆盖）"]
+    K1["__kvm_tlb_flush_vmid → vmalls12e1is 仍广播"]
+  end
+```
