@@ -415,3 +415,100 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 
 - 25.03 的优化**不改变 KVM 自己的 stage-2 失效**（VMID TLBI 广播）；那由 **Directed Stage-2 TLBI**（v4 未合并）处理，且后者有 VFIO/Realm/pinned 等排除。
 - 如果 host 噪声主要来自 KVM stage-2（guest 频繁 mmap/munmap/内存热迁移），25.03 这套不够，需要 Directed Stage-2。
+
+---
+
+## 10. 流程图：Host / Guest 的影响范围与执行路径
+
+### 10.1 总览：两个世界、三条失效路径
+
+```mermaid
+flowchart TB
+  subgraph HOST["Host 世界（物理 CPU）"]
+    HP["host 进程<br/>(QEMU / 数据库 / unixbench)"] --> HF["host 内核 flush_tlb_*"]
+    HF --> HD{"disable_tlbflush_is<br/>对应 bit 开了吗？"}
+    HD -- "没开（默认）" --> HB["广播 TLBI (aside1is)<br/>→ 所有 host CPU 都处理"]
+    HD -- "开了" --> HI["IPI 到 mm_cpumask(mm)<br/>→ 只通知跑过该 mm 的 host CPU"]
+    HI --> HL["目标 CPU 本地 TLBI (aside1)"]
+  end
+  subgraph GUEST["Guest 世界（vCPU）"]
+    GP["guest 进程<br/>(VM 内 unixbench)"] --> GF["guest 内核 flush_tlb_*"]
+    GF --> GD{"guest 内核<br/>TLBI_IPI 开了吗？"}
+    GD -- "开了" --> GI["guest IPI (SGI) 到<br/>guest mm_cpumask 里的 vCPU"]
+    GI --> GL["vCPU 本地 TLBI (aside1)"]
+    GD -- "没开（广播型）" --> GB["广播型 TLBI<br/>受 HCR_EL2.FB 控制"]
+    GB --> GFB{"HCR_EL2.FB?"}
+    GFB -- "1（默认）" --> GBR["IS 域广播<br/>→ 打搅全 host CPU（噪声）"]
+    GFB -- "0（kvm-arm.hcr_nofb=1）" --> GBL["仅本地失效 → 会漏刷<br/>（必须配 guest TLBI_IPI）"]
+  end
+```
+
+### 10.2 Host 路径（序列图）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as Host 进程 (mm)
+  participant K as Host 内核
+  participant C1 as 物理 CPU A（跑过该 mm）
+  participant C2 as 物理 CPU B（跑过该 mm）
+  participant C3 as 物理 CPU C（无关）
+  P->>K: munmap / mprotect → flush_tlb_*
+  K->>K: test_tlbi_ipi_<flag>()?
+  alt bit 未开（默认）
+    K->>C1: 广播 TLBI（aside1is，IS 域）
+    K->>C2: 广播 TLBI
+    K->>C3: 广播 TLBI（无关也被打扰）
+  else bit 已开（disable_tlbflush_is=...）
+    K->>C1: IPI（mm_cpumask 里有它）
+    C1->>C1: 本地 TLBI（aside1）+ DSB
+    C1-->>K: 完成
+    K->>C2: IPI
+    C2->>C2: 本地 TLBI + DSB
+    C2-->>K: 完成
+    Note over C3: 不被通知（省了）
+  end
+```
+
+### 10.3 Guest 路径（序列图）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as Guest 进程
+  participant GK as Guest 内核
+  participant V1 as vCPU 1（pCPU A）
+  participant V2 as vCPU 2（pCPU B）
+  participant H as 无关 host CPU
+  G->>GK: munmap / mprotect
+  GK->>GK: test_tlbi_ipi_<flag>()?（guest 内核自己的配置）
+  alt guest 开了 TLBI_IPI
+    GK->>V1: guest IPI（SGI）→ vCPU 1
+    V1->>V1: 本地 TLBI（aside1）+ DSB
+    GK->>V2: guest IPI（SGI）→ vCPU 2
+    V2->>V2: 本地 TLBI + DSB
+    Note over H: 不受影响
+  else guest 没开（广播型 TLBI）
+    GK->>V1: 广播型 TLBI（受 FB 控制）
+    Note over V1,V2: FB=1：IS 域广播（含 H，噪声）
+    Note over V1,V2: FB=0：仅本地失效 → 其他 vCPU 漏刷
+  end
+```
+
+### 10.4 HCR_EL2.FB 的作用
+
+```mermaid
+flowchart LR
+  A["guest EL1 执行广播型 TLBI<br/>(如 aside1is)"] --> B{"HCR_EL2.FB"}
+  B -- "FB=1（默认）" --> C["硬件广播到 Inner Shareable 域<br/>（全 host CPU 都处理）"]
+  B -- "FB=0（kvm-arm.hcr_nofb=1）" --> D["硬件只做本地失效<br/>（不再广播）"]
+  D --> E["guest 必须靠自己的 TLBI_IPI<br/>通知其他 vCPU（否则漏刷）"]
+```
+
+### 10.5 谁影响谁（速查）
+
+| 发起者 | 失效对象 | 影响范围 | 控制开关 |
+|---|---|---|---|
+| host 进程 | host mm | IPI：mm_cpumask(mm)；广播：全 host | host cmdline `disable_tlbflush_is` |
+| guest 进程 | guest mm（stage-1） | IPI：guest vCPUs；FB=1：全 host 广播 | guest 内核 TLBI_IPI + host `kvm-arm.hcr_nofb` |
+| KVM（stage-2） | guest stage-2 | 全 host（VMID 广播） | 未覆盖（Directed Stage-2 未合并） |
