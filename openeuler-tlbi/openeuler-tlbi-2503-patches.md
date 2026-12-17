@@ -830,3 +830,39 @@ static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long uadd
    - 交叉点：k 小（1~几个 CPU，如绑核 vCPU）→ IPI 明显优；k 大 → 广播优。**25.03 代码只判断 `cpumask_full`，没有按 `cpumask_weight` 阈值回退**，所以"大而不满"的窗口里 IPI 可能比广播更贵；而且因为从不 clear，mask 一旦沾满很多 CPU 就基本永久失去优化收益（直到 mm 销毁）。
 4. **为什么 25.03 还这么改**：修复对应的 bug 是 Gitee **#IBU2Y1**（"百虚机并发，基础性能线性度>80%需求未达标"，Kunpeng 920，120 VM unixbench 线性度仅 ~48–55%，commit `056f91a0c5` "fix the problem of incorrect TLB flashing"，Fixes `ebfca9b4d3c1`）。原 `switch` 位版每次上下文切换都做 `local_flush_tlb_mm(prev)` + 清位，热路径开销/正确性风险导致回退；25.03 选择"只 set + 满则回退广播"以换稳定与性能。这也解释了 Kconfig 标 `EXPERIMENTAL` 及 "learning and debugging only" 的提示。
 5. **若要继续改进**（25.03 未做）：按权重阈值选择（`cpumask_weight(mm_cpumask(mm)) >= 某个比例 * num_online_cpus()` 时广播）；或恢复安全版的 `new_context()`/ASID 回收清位、或修好 ordering 后重新引入可选的 `switch` 收缩；或在绑核 vCPU 场景下用更小粒度的跟踪。
+
+---
+
+## 14. Guest 的 TLBI 需要被 KVM 捕获执行吗？——不需要，KVM 不 trap
+
+### 14.1 结论
+
+**Guest EL1 的 TLBI 指令不被 KVM 捕获/模拟**：它就在 vCPU 所在的物理 CPU 上由硬件直接执行（和 guest 其他普通指令一样）。KVM 只在三处参与：设置 `HCR_EL2`（`HCR_FB`）、vCPU 载入/迁移时清上下文、以及 **KVM 自己改 stage-2 页表时**主动发 VMID TLBI。
+
+### 14.2 为什么不 trap（25.03 / 6.6 代码证据）
+
+- `arch/arm64/include/asm/kvm_arm.h` 的 `HCR_GUEST_FLAGS`（KVM 给 guest 的 `HCR_EL2` 默认值）：
+  ```c
+  #define HCR_GUEST_FLAGS (HCR_TSC | HCR_TSW | HCR_TWE | HCR_TWI | HCR_VM | \
+                           HCR_BSU_IS | HCR_FB | HCR_TACR | \
+                           HCR_AMO | HCR_SWIO | HCR_TIDCP | HCR_RW | HCR_TLOR | \
+                           HCR_FMO | HCR_IMO | HCR_PTW | HCR_TID3)
+  ```
+  - **没有** `HCR_TTLB` / `HCR_TTLBIS` / `HCR_TTLBOS`（虽然 kvm_arm.h 里定义了这三个 trap 位，但 KVM 没设）→ guest EL1 的 TLB 维护指令不进 EL2；
+  - **有 `HCR_FB`**（bit 9）→ 默认把 guest EL1 的 TLBI/IC 维护操作**广播到 Inner Shareable 域**（打到全 host CPU，噪声来源）。`kvm-arm.hcr_nofb=1` 时 `vcpu_reset_hcr()` 做 `vcpu->arch.hcr_el2 &= ~HCR_FB;` → 这些指令变为仅本地生效。
+- 硬件用 **VMID（来自 `VTTBR_EL2`）+ ASID** 给 TLB 项打标签：guest EL1 的 `TLBI VAE1/ASIDE1/...` 只失效"当前 VMID 下对应 ASID/VA"的项，**不会影响 host 或其他 VM**。arm64 KVM 用硬件 stage-2 页表（不是影子页表），不需要靠 trap TLBI 来同步；所以 KVM 不必、也没有 trap 它。
+- guest 内核里跑的是与 host 同一份 `arch/arm64/kernel/tlbflush.c`（或 25.03 的 `tlbflush.h` 内联）代码；guest 的 `mm_cpumask` = **vCPU 集合**（guest CPU id），IPI = **虚拟 SGI**（经 GICv3 虚拟化 / KVM vGIC 投递到目标 vCPU）。注意：**TLBI 本身不 trap，但 guest IPI（SGI）的注入由 vGIC 完成**；目标 vCPU 收到虚拟中断后在自己的 pCPU 上执行本地 `tlbi`。
+
+### 14.3 KVM 真正参与的三件事
+
+| KVM 动作 | 代码 | 说明 |
+|---|---|---|
+| 配置 `HCR_EL2.FB` | `vcpu_reset_hcr()`（kvm_emulate.h）：默认 `HCR_GUEST_FLAGS` 带 `HCR_FB`；`kvm_hcr_nofb` 时 `&= ~HCR_FB` | FB=1：guest TLBI 广播全 IS 域；FB=0：仅本地 → guest 必须靠自己的 TLBI_IPI（虚拟 SGI）通知其他 vCPU，否则漏刷 |
+| vCPU 载入 / 迁移到新 pCPU 时清上下文 | `kvm_arch_vcpu_load()`（arch/arm64/kvm/arm.c L592-608）：原有 `*last_ran != vcpu_id` 路径 + 10/10 新增 `kvm_hcr_nofb && pre_pcpu != cpu && !flushed` 路径 → `kvm_call_hyp(__kvm_flush_cpu_context, mmu)` | hyp 实现（hyp/nvhe/tlb.c L229-242）：切到该 VMID 后本地执行 `__tlbi(vmalle1)` + `ic iallu` + `dsb(nsh)` + `isb()` —— 清 TLB 与 I-cache 的整个 vCPU 上下文（"nuke the whole vcpu context"） |
+| **KVM 自己改 stage-2 页表**时发 VMID TLBI | hyp/nvhe/tlb.c：`__kvm_tlb_flush_vmid()` → `vmalls12e1is` + `dsb(ish)` + `isb()`；`__kvm_tlb_flush_vmid_ipa()` → `ipas2e1is` + `vmalle1is`；`__kvm_tlb_flush_vmid_range()` → `vmalle1is` | 触发场景：MMIO 缺页处理完、memslot 变更、dirty log / page aging 写保护、hugepage 拆分等。**这些是 KVM 主动发出的 stage-2 失效，不是对 guest TLBI 的 trap**；且仍是全机广播（Directed Stage-2 TLBI v4 未合并要改的就是它们） |
+
+### 14.4 一句话总结
+
+- **guest TLBI：不 trap** —— 硬件在 vCPU 的 pCPU 上原生执行，VMID/ASID 隔离；`HCR_EL2.FB` 决定它是"广播全 IS 域"还是"只本地"。
+- **guest 要"定向"**：靠 guest 内核自己的 TLBI_IPI 发虚拟 SGI 让其他 vCPU 各自本地 `tlbi`（vGIC 负责投递 SGI）。
+- **KVM 侧只做**：设/清 `HCR_FB`、vCPU 迁移时 `__kvm_flush_cpu_context` 兜底、以及 stage-2 变更时自己发 VMID TLBI（`vmalls12e1is` 广播，属 Directed Stage-2 的范围）。
