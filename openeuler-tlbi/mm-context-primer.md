@@ -545,6 +545,8 @@ if (prev != next) {
 - **代价**：每次上下文切换多一次本地 `aside1 + dsb(nsh)`，所以单独给一个 `switch` 位按需开启；
 - **另一处收缩**：`new_context()` 换新 ASID 时 `cpumask_clear(mm_cpumask(mm))`（01/10）——旧 ASID 的 TLB 项作废，mask 清零后当前 CPU 再由快路径 set 自己。
 
+> ⚠️ **25.03 实际代码没有 switch 位**：openEuler-25.03（6.6 基线）最终由提交 `056f91a0c5` 重写了实现——删除 `disable_tlbflush_is` 参数及 `switch` 位，`switch_mm` 只 `cpumask_set_cpu(cpu, mm_cpumask(next))`，不清 prev、不 local flush；`mm_cpumask` 运行时只增不减，满员由 `cpumask_full()` 自动回退广播（`flush_tlb_mm`/`flush_tlb_page` 走 IPI，range 仍广播）。上面 §7.6 的 switch 位机制属于 1.0-LTS 10 补丁系列（及 6.6 上最初移植 `ebfca9b4d3`），已被 25.03 删除。详见 `openeuler-tlbi-2503-patches.md` §13。
+
 ---
 
 ## 8. 参考

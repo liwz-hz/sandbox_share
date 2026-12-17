@@ -2,6 +2,8 @@
 
 > 目的：找到 openEuler 25.03 文档里「TLBi 优化」特性对应的**实际补丁**，给出链接，并把"哪个补丁做什么"对上号。
 > 结论先行：25.03 的 TLBi 优化 = **openEuler-1.0-LTS 的一个 10 补丁系列**（2021-12，v1/v2），核心是 **TLBI_IPI**（Host/Guest 用 IPI 定向替代广播）**+ 关闭 HCR_EL2.FB**（guest TLBI 不强制广播）；动机是 Gitee issue **#I4BLL0**（一个 DIE 部署多台 VM 后 unixbench spawn 性能线性度下降）。
+>
+> ⚠️ **重要修正（2025-03 最终形态）**：25.03 实际分支（`openEuler-25.03`，6.6 基线）最终代码经过两次提交：`ebfca9b4d3`（2025-03-06，移植 1.0-LTS 机制）→ **`056f91a0c5`（2025-03-18，"fix the problem of incorrect TLB flashing"）重写**：**删除了 `disable_tlbflush_is` 引导参数和 `switch` 位**、删除了 `arch/arm64/kernel/tlbflush.c`、删除了 `switch_mm` 里"清 `mm_cpumask(prev)` + `local_flush_tlb_mm(prev)`"；改为 `CONFIG_ARM64_TLBI_IPI=y` 直接生效，只对 `flush_tlb_mm` / `flush_tlb_page` 走 IPI，`mm_cpumask` 满（`cpumask_full`）时回退广播；`flush_tlb_range` 仍为广播。本文 §0–§12 描述的是 1.0-LTS 10 补丁的机制（历史/RFC 形态），25.03 实际代码见 **§13**。
 
 ---
 
@@ -735,3 +737,74 @@ flowchart TB
     K1["__kvm_tlb_flush_vmid → vmalls12e1is 仍广播"]
   end
 ```
+
+---
+
+## 13. 25.03 实际代码形态（`openEuler-25.03` 分支 / 6.6 基线）：没有 `switch` 位
+
+> 这一节纠正 §0–§12：那些是 1.0-LTS（4.19）10 补丁的机制；25.03 分支最终代码已被 `056f91a0c5` 重写。
+
+### 13.1 两个提交
+
+| 提交 | 日期 | 说明 |
+|---|---|---|
+| `ebfca9b4d3` | 2025-03-06 | "tlbi: Do not force the broadcasting of TLBI and ICache, and add TLB flush helpers based on IPI."（kunpeng inclusion，bugzilla #I4BLL0）— 移植 1.0-LTS 机制：`disable_tlbflush_is`（`mm`/`page`/`switch` 位）、`switch_mm` 清位 + 本地 flush、`tlbflush.c`、`new_context` 清 mask、CPU 下线清 mask |
+| `056f91a0c5` | 2025-03-18 | "tlbi: fix the problem of incorrect TLB flashing"（bugzilla #IBU2Y1，Fixes `ebfca9b4d3c1`）— **重写**：删除 `disable_tlbflush_is` 参数和全部 flag（含 `switch`）；删除 `tlbflush.c`；删除 `switch_mm` 里的清位/本地 flush；删除 `new_context` 清位与 `__cpu_disable` 清位；改为 `tlbflush.h` 内联实现 + `cpumask_full` 回退 |
+
+### 13.2 25.03 最终代码（`arch/arm64/include/asm/tlbflush.h`，`CONFIG_ARM64_TLBI_IPI` 下）
+
+```c
+static inline void flush_tlb_mm(struct mm_struct *mm)
+{
+	if (unlikely(cpumask_full(mm_cpumask(mm)))) {      // mask 满了 → 广播回退
+		flush_tlb_mm_nosync(mm);                   // aside1is 广播
+		dsb(ish);
+	} else {
+		on_each_cpu_mask(mm_cpumask(mm), (smp_call_func_t)local_flush_tlb_mm, mm, 1);
+	}
+}
+
+static inline void flush_tlb_page(struct vm_area_struct *vma, unsigned long uaddr)
+{
+	...
+	if (unlikely(cpumask_full(mm_cpumask(vma->vm_mm)))) {
+		flush_tlb_page_nosync(vma, uaddr);         // vale1is 广播
+		dsb(ish);
+	} else {
+		on_each_cpu_mask(mm_cpumask(vma->vm_mm), ipi_flush_tlb_page, &ta, 1);
+	}
+}
+```
+
+- **只有 `flush_tlb_mm` 和 `flush_tlb_page` 走 IPI**；`__flush_tlb_range_nosync` / `__flush_tlb_range` 仍用 `vale1is/vae1is`（含 ARMv8.4 TLBI RANGE 的 `__flush_tlb_range_op`）→ **range 不优化**；
+- **没有 `disable_tlbflush_is` 引导参数**：`CONFIG_ARM64_TLBI_IPI=y` 即编译生效，运行时用 `cpumask_full(mm_cpumask(mm))` 在"IPI 定向"与"广播回退"之间自动选择；
+- **没有 `switch` 位 / switch_mm 收缩**：
+  ```c
+  static inline void __switch_mm(struct mm_struct *next)
+  {
+  #ifdef CONFIG_ARM64_TLBI_IPI
+  	unsigned int cpu = smp_processor_id();
+  	cpumask_set_cpu(cpu, mm_cpumask(next));   // 只 set，不 clear prev
+  #endif
+  	...
+  }
+  static inline void switch_mm(struct mm_struct *prev, struct mm_struct *next, struct task_struct *tsk)
+  {
+  	if (prev != next)
+  		__switch_mm(next);               // 无 clear_cpu(prev) / local_flush_tlb_mm(prev)
+  	update_saved_ttbr0(tsk, next);
+  }
+  ```
+  `new_context()` / `__cpu_disable()` 的清位也被删除 → 25.03 里 `mm_cpumask` **运行时只 set 不 clear**，随调度历史增长；满员后由 `cpumask_full` 自动回退广播兜底（范围可控性靠回退，而不是靠 switch 位收缩）。
+
+### 13.3 开关状态（25.03 分支）
+
+| 项 | 状态 |
+|---|---|
+| `arch/arm64/configs/openeuler_defconfig` | `# CONFIG_ARM64_TLBI_IPI is not set`、`# CONFIG_ARM64_KVM_HCR_NOFB is not set`（**默认未开**，需按文档 menuconfig 手动打开） |
+| `arch/arm64/Kconfig` → `ARM64_TLBI_IPI` | `bool "IPI based ARM64 TLB invalidation(EXPERIMENTAL)"`，default n，help 写 "used for learning and debugging only. Please don't enable it on commercial products." |
+| `arch/arm64/kvm/Kconfig` → `ARM64_KVM_HCR_NOFB` | `bool "Disable HCR_EL2.FB on kvm(EXPERIMENTAL)"` |
+| `disable_tlbflush_is` 参数 | **不存在**（`switch` 位随之不存在） |
+| `kvm-arm.hcr_nofb` 参数 | 仍在：`arch/arm64/kvm/arm.c` `early_param("kvm-arm.hcr_nofb", early_hcr_nofb_cfg)`；`kvm_emulate.h` 的 `vcpu_reset_hcr()` 里 `if (unlikely(kvm_hcr_nofb)) vcpu->arch.hcr_el2 &= ~HCR_FB;`；`kvm_arch_vcpu_load()` 里 `if (unlikely(kvm_hcr_nofb) && vcpu->pre_pcpu != cpu && !flushed) kvm_call_hyp(__kvm_flush_cpu_context, mmu);` |
+
+**回答"当前这个优化有没有开 switch"**：**没有**——25.03 的最终实现没有 `switch` 位/开关；`switch` 只存在于 1.0-LTS 的 v2 系列和 6.6 上最初移植的 `ebfca9b4d3` 中，被 `056f91a0c5` 整体删除。25.03 默认 defconfig 里 `CONFIG_ARM64_TLBI_IPI` / `CONFIG_ARM64_KVM_HCR_NOFB` 也都没开，需要按 25.03 文档手动开启 + 加 `kvm-arm.hcr_nofb=1`。
