@@ -878,3 +878,70 @@ TLBI_IPI 在 guest 里要靠 IPI（虚拟 SGI）通知其他 vCPU。GIC 的"直�
 | **GICv4.1** | vLPI 直接注入 + **vSGI 直接注入**（`GICR_VSGIR` / `GICR_VSGIPENDR` 命令寄存器；`GICD_TYPER2.nASSGIcap` 能力、guest 置 `GICD_CTLR.nASSGIreq` 启用，即 "No Active vSGI" 模式） | guest 写 `ICC_SGI1R_EL1` **仍 trap 到 EL2**（`access_gic_sgi → vgic_v3_dispatch_sgi`），但 KVM 对 `irq->hw=true` 的 SGI 不再走 list register：调 `irq_set_irqchip_state(host_irq, PENDING, true)` → GIC 驱动写 `GICR_VSGIR`（`irq-gic-v3-its.c`：`writel_relaxed(vpe->vpe_id, base + GICR_VSGIR)` 并轮询 `GICR_VSGIPENDR.BUSY`）→ **硬件直接向目标 vPE 注入 vSGI**，无 LR/维护中断，硬件只管 pending（不维护 active 状态） |
 
 - KVM 侧对应代码：`vgic_v4_configure_vsgis()` / `vgic_v4_enable_vsgis()` / `vgic_v4_disable_vsgis()`（`arch/arm64/kvm/vgic/vgic-v4.c` L116-206）；`GICD_CTLR.nASSGIreq` 读写协商在 `vgic-mmio-v3.c` L95/L128-140；host 驱动侧 `gic_dist_config()` 在 `GICD_TYPER2_nASSGIcap` 存在时置 `GICD_CTLR_nASSGIreq`（`irq-gic-v3.c` L1192-1195）。
+
+### 14.6 单 vCPU 迁移场景（A → B → C → A → B）：回来时怎么处理？
+
+**结论**：不是"给整个 VM 广播一次 TLBI"，而是 vCPU **下次在目标 pCPU 上被调度（`kvm_arch_vcpu_load`）时，在那个 pCPU 本地做一次 VMID 级全上下文失效**：`__kvm_flush_cpu_context()` → 切到该 VM 的 VMID 后执行 `__tlbi(vmalle1)` + `ic iallu` + `dsb(nsh)` + `isb()`。只影响当前 pCPU，不发 IPI、不影响其他 pCPU。
+
+#### 触发点：`kvm_arch_vcpu_load(vcpu, cpu)`（arch/arm64/kvm/arm.c L572-608）
+
+```c
+mmu = vcpu->arch.hw_mmu;
+last_ran = this_cpu_ptr(mmu->last_vcpu_ran);   // 每 pCPU 一份：该 VM 上次跑的是哪个 vCPU
+
+if (*last_ran != vcpu->vcpu_id) {              // 分支 1：同 VM 不同 vCPU 共享过该 pCPU
+	kvm_call_hyp(__kvm_flush_cpu_context, mmu);
+	*last_ran = vcpu->vcpu_id;
+	flushed = true;
+}
+#ifdef CONFIG_ARM64_KVM_HCR_NOFB
+/* FB 清除后，vCPU 换到新物理 CPU 必须 nuke 上下文 */
+if (unlikely(kvm_hcr_nofb) && vcpu->pre_pcpu != cpu && !flushed)   // 分支 2：本 vCPU 迁移了
+	kvm_call_hyp(__kvm_flush_cpu_context, mmu);
+#endif
+vcpu->cpu = cpu;
+```
+
+- `vcpu->pre_pcpu`：在 `kvm_arch_vcpu_put()` 里设为 `vcpu->pre_pcpu = vcpu->cpu`（上次运行的 pCPU），初值 `-1`（virt/kvm/kvm_main.c L509）；
+- 分支 1 是 KVM 原有逻辑：保证"TLB 和 I-cache 对每个 vCPU 私有"——guest 不会去清同 VM 另一个 vCPU 在同一个 pCPU 上留下的项，所以换 vCPU 时 KVM 清；
+- 分支 2 是 10/10 新增：**FB=0 后 guest 的 TLBI/IC 不再广播**，本 vCPU 换到新 pCPU 时，新 pCPU 可能还留着它上次在这里跑的旧项 → 必须清。
+
+#### 单 vCPU 的 A → B → C → A → B 逐站
+
+| 时刻 | 进入时 `last_ran`（该 pCPU） | `pre_pcpu` | 哪个分支触发 | 动作 |
+|---|---|---|---|---|
+| 首次到 A | `-1` | `-1` | 分支 1（`!= v`） | A 上 `__kvm_flush_cpu_context`；`last_ran[A]=v`；put 时 `pre_pcpu=A` |
+| 迁到 B | `-1` | `A` | 分支 1（`!= v`） | B 上 flush；`last_ran[B]=v`；`flushed=true` 使分支 2 跳过；put 时 `pre_pcpu=B` |
+| 迁到 C | `-1` | `B` | 分支 1 | C 上 flush；`last_ran[C]=v`；put 时 `pre_pcpu=C` |
+| **回到 A** | **`v`**（还是它） | `C` | 分支 1 不触发；**分支 2（`C != A`）触发** | **A 上本地 `vmalle1` + `ic iallu`，清掉 A 上次留下的旧项**；put 时 `pre_pcpu=A` |
+| 再到 B | `v` | `A` | 分支 1 不触发；**分支 2 触发** | B 上本地 flush |
+| 一直在同一 pCPU 重调度 | `v` | `cpu` 相同 | 都不触发 | 不需要清（上下文没换） |
+
+#### 为什么"回来"要清、且清在目标 pCPU 而不是离开时清旧 pCPU
+
+- guest 以为 TLB/I-cache 是它这个 vCPU 私有的；FB=0 时 guest 的本地 TLBI/IC 维护只作用于当前 pCPU。离开 pCPU 时若不清，A 上会残留该 VMID 的旧翻译/旧指令缓存；等 vCPU 再回到 A，若不处理就可能命中旧项。
+- KVM 选择**延迟到 `vcpu_load` 时在目标 pCPU 本地清**：
+  - 别的 VM 跑在 A 上？VMID 不同，互不干扰（硬件 VMID 标签隔离）；
+  - 同 VM 的另一个 vCPU 来跑 A？分支 1（`last_ran != vcpu_id`）会清；
+  - 本 vCPU 回到 A？分支 2（`pre_pcpu != cpu`）会清；
+  - 所以旧 pCPU 不用主动发 IPI，正确性由"下次 load 时本地 nuke"保证。
+
+#### `__kvm_flush_cpu_context` 到底做了什么（hyp/nvhe/tlb.c L229-242）
+
+```c
+void __kvm_flush_cpu_context(struct kvm_s2_mmu *mmu)
+{
+	struct tlb_inv_context cxt;
+
+	__tlb_switch_to_guest(mmu, &cxt, false);   // 切 VTTBR_EL2 到该 VM 的 VMID
+	__tlbi(vmalle1);                           // 本地（无 IS 后缀）：清当前 VMID 的全部 EL1&0 TLB 项
+	asm volatile("ic iallu");                  // 本地：清全部 I-cache
+	dsb(nsh);                                  // 等失效完成
+	isb();
+	__tlb_switch_to_host(&cxt);                // 切回 host VMID
+}
+```
+
+- 是 **VMID 级**（作用于该 VM 的项，不误伤 host/其他 VM），也是 **本地**（`vmalle1` 不带 `is`，不发广播、不发 IPI）；
+- 对比 KVM 自己改 stage-2 时用的 `__kvm_tlb_flush_vmid()` → `__tlbi(vmalls12e1is)` + `dsb(ish)`（全 IS 域广播，属 Directed Stage-2 要改的对象）；
+- 所以回答"回来时进行 vm 级别的 tlbi？"——是"**该 VMID 在本 pCPU 的本地全刷**"，不是全机广播；而且发生在 `kvm_arch_vcpu_load`（每次 vCPU 被调度上某个 pCPU 时），不只是"回来时"。
