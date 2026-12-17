@@ -146,3 +146,245 @@ disable_tlbflush_is= [page,range,switch,]mm
 - 06/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/L5L6WZXIHJ77Z6GQSUF6PHDHLFSVO3YL/
 - 10/10 v2：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/BR64KVMNXCCU232FQJUZW7GTUNM6BJ76/
 - OLK-6.6 后续修复系列（0/2）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/YAHQJYWXOIGATSWC2IK24YT4AUGUPP43/
+
+---
+
+## 8. 代码导读（关键片段 + 上下文）
+
+> 阅读顺序：**Kconfig → 参数解析（tlbflush.c）→ 分发（flush_tlb_*）→ 指令级（tlbflush.h）→ switch_mm / mm_cpumask → KVM（kvm_emulate.h + arm.c）**。
+> 下面每段都是补丁里的真实 hunk（v2 系列）。
+
+### 8.1 阅读地图
+
+| 文件 | 函数/符号 | 看什么 |
+|---|---|---|
+| `arch/arm64/Kconfig` | `ARM64_TLBI_IPI` | 编译开关（default n） |
+| `arch/arm64/kernel/tlbflush.c` | `disable_tlbflush_is`、`test_tlbi_ipi_*`、`flush_tlb_mm/page/range` | 参数解析 + 分发到 IPI 或广播 |
+| `arch/arm64/include/asm/tlbflush.h` | `local_flush_tlb_mm`（`aside1`，非 IS）vs `#else` 里的 `aside1is/vale1is`（IS 广播） | **指令级的"本地 vs 广播"** |
+| `arch/arm64/include/asm/mmu_context.h` | `switch_mm()` | 切 mm 时是否清 `mm_cpumask` + 本地 flush |
+| `arch/arm64/kernel/smp.c`、`arch/arm64/mm/context.c` | `mm_cpumask` 维护 | "该通知谁"的位图 |
+| `arch/arm64/include/asm/kvm_emulate.h`、`virt/kvm/arm/arm.c` | `HCR_FB`、`kvm_hcr_nofb`、`kvm_arch_vcpu_load` | guest 侧关 FB + vCPU 迁移时 nuke 上下文 |
+
+### 8.2 开关与参数解析（03/10 + 04/10）
+
+```kconfig
+# arch/arm64/Kconfig (03/10)
+config ARM64_TLBI_IPI
+	bool "IPI based ARM64 TLB invalidation"
+	depends on ARM64
+	default n
+	help
+	  adds new boot parameter 'disable_tlbflush_is' to disable TLB flush
+	  within the same inner shareable domain ...
+```
+
+```c
+// arch/arm64/kernel/tlbflush.c (04/10)
+unsigned int disable_tlbflush_is;
+#define FLAG_TLBFLUSH_RANGE	0x0001
+#define FLAG_TLBFLUSH_PAGE	0x0002
+#define FLAG_TLBFLUSH_SWITCH	0x0004
+#define FLAG_TLBFLUSH_MM	0x0008
+
+#define TEST_TLBFLUSH_FLAG_EXTERN(flag, FLAG)			\
+bool test_tlbi_ipi_##flag(void)					\
+{								\
+	return !!(disable_tlbflush_is & FLAG_TLBFLUSH_##FLAG);	\
+}
+
+static int __init disable_tlbflush_is_setup(char *str)
+{
+	unsigned int flags = 0;
+	while (isalpha(*str)) {
+		if (!strncmp(str, "range,", 6)) { str += 6; flags |= FLAG_TLBFLUSH_RANGE; continue; }
+		if (!strncmp(str, "page,", 5))  { str += 5; flags |= FLAG_TLBFLUSH_PAGE;  continue; }
+		if (!strncmp(str, "switch,", 7)){ str += 7; flags |= FLAG_TLBFLUSH_SWITCH; continue; }
+		if (!strcmp(str, "mm"))         { str += 2; flags |= FLAG_TLBFLUSH_MM; break; }
+		pr_warn("disable_tlbflush_is: Error, unknown flag\n");
+		return 0;
+	}
+	disable_tlbflush_is = flags;
+	pr_info("DISABLE_TLBFLUSH_IS : [%s] [%s] [%s] [%s]\n", ...);
+	return 0;
+}
+early_param("disable_tlbflush_is", disable_tlbflush_is_setup);
+```
+
+**读法**：
+- 4 个 bit 对应 4 条 flush 路径（`mm/page/range/switch`）；
+- `mm` 必须放**最后**（`strcmp` 而非 `strncmp`），前面用 `strncmp` 吃掉带逗号的 flag；
+- 改成 `early_param`：在启动很早解析，之后任何 flush 都能看到最终值；
+- `pr_info` 会打印哪几个 flag 生效——**看 dmesg 就能确认**；
+- `#ifndef CONFIG_ARM64_TLBI_IPI` 时 `test_tlbi_ipi_*` 恒返回 `false`（编译期裁剪）。
+
+### 8.3 分发核心：`flush_tlb_*` 走 IPI 还是广播（04/10）
+
+```c
+// arch/arm64/kernel/tlbflush.c
+void flush_tlb_mm(struct mm_struct *mm)
+{
+#ifdef CONFIG_ARM64_TLBI_IPI
+	if (unlikely(test_tlbi_ipi_mm()))
+		on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm,
+				 (void *)mm, true);
+	else
+#endif
+		__flush_tlb_mm(mm);
+}
+
+void flush_tlb_page_nosync(struct vm_area_struct *vma, unsigned long uaddr)
+{
+	...
+#ifdef CONFIG_ARM64_TLBI_IPI
+	if (unlikely(test_tlbi_ipi_page()))
+		on_each_cpu_mask(mm_cpumask(vma->vm_mm),
+				 ipi_flush_tlb_page_nosync, &addr, true);
+	else
+#endif
+		__flush_tlb_page_nosync(vma, uaddr);
+}
+
+void __flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+		       unsigned long end, ...)
+{
+	...
+#ifdef CONFIG_ARM64_TLBI_IPI
+	if (unlikely(test_tlbi_ipi_range())) {
+		struct tlb_args ta = { .ta_start = start, .ta_end = end, ... };
+		on_each_cpu_mask(mm_cpumask(vma->vm_mm),
+				 ipi_flush_tlb_range, &ta, true);
+	} else
+#endif
+		... /* 广播路径 */
+}
+```
+
+**读法**：三条路径同一模板——**`test_tlbi_ipi_<flag>()` 为真 → `on_each_cpu_mask(mm_cpumask(mm), ipi_flush_*, arg, true)`；否则广播**。
+- `on_each_cpu_mask(..., true)` 的 `true` = **等所有目标 IPI 完成再返回**（shootdown 语义：页表释放前必须完成）；
+- 目标集合 = `mm_cpumask(mm)`——这就是为什么 01/10 要恢复 `mm_cpumask`。
+
+### 8.4 指令级：`aside1`（本地）vs `aside1is`（广播）
+
+```c
+// arch/arm64/include/asm/tlbflush.h (06/10 的 #ifdef 结构)
+#ifdef CONFIG_ARM64_TLBI_IPI
+static inline void local_flush_tlb_mm(struct mm_struct *mm)
+{
+	unsigned long asid = __TLBI_VADDR(0, ASID(mm));
+	dsb(nshst);
+	__tlbi(aside1, asid);          // ← 没有 "is"：本地（non-shareable）
+	__tlbi_user(aside1, asid);
+	dsb(nsh);
+}
+#else
+static inline void flush_tlb_mm(struct mm_struct *mm)
+{
+	unsigned long asid = __TLBI_VADDR(0, ASID(mm));
+	dsb(ishst);
+	__tlbi(aside1is, asid);        // ← 带 "is"：Inner Shareable 广播
+	__tlbi_user(aside1is, asid);
+	dsb(ish);
+}
+static inline void flush_tlb_page_nosync(...)
+{ ... __tlbi(vale1is, addr); ... }
+static inline void __flush_tlb_range(...)
+{ ... __tlbi(vale1is / vae1is, addr); ... }
+#endif
+```
+
+**读法**：`is` 后缀 = inner-shareable 广播；`local_flush_tlb_mm` 用不带 `is` 的 `aside1` + `dsb(nsh*)`——**IPI 到的每个 CPU 在本地执行这个本地失效**。`#ifdef CONFIG_ARM64_TLBI_IPI` 把广播版 inline 函数换成"外部实现 + 本地版"。
+
+### 8.5 `switch_mm`：切 mm 时的 `mm_cpumask` 清理（04/10）
+
+```c
+// arch/arm64/include/asm/mmu_context.h
+if (prev != next) {
+	__switch_mm(next);
+#ifdef CONFIG_ARM64_TLBI_IPI
+	if (unlikely(test_tlbi_ipi_switch())) {
+		cpumask_clear_cpu(cpu, mm_cpumask(prev));
+		local_flush_tlb_mm(prev);
+	}
+#endif
+}
+```
+
+**读法**：`switch` flag 打开时，切走 `prev` 时**清本 CPU 在 `prev` 的 mm_cpumask 位**（以后 flush `prev` 不用再 IPI 本 CPU）并**本地 flush `prev`**（`local_flush_tlb_mm` 的非 IS 版）。
+⚠️ 注意：参数文档写 "switch  don't local_flush_tlb_mm when switch_mm"，但代码里 `test_tlbi_ipi_switch()` 为真才执行 `clear + local_flush_tlb_mm`——**读代码以这里为准**（文档措辞容易误读）。
+
+### 8.6 `mm_cpumask` 维护（01/10）
+
+```c
+// arch/arm64/kernel/smp.c
+secondary_start_kernel():  cpumask_set_cpu(cpu, mm_cpumask(mm));
+__cpu_disable():           clear_tasks_mm_cpumask(cpu);
+
+// arch/arm64/mm/context.c
+new_context():             cpumask_clear(mm_cpumask(mm));   // 分配新 ASID 时重置
+check_and_switch_context(): cpumask_set_cpu(cpu, mm_cpumask(mm)); // 切到该 mm 时登记
+```
+
+**读法**：`mm_cpumask` 是"**这个地址空间在哪些 CPU 上出现过**"的位图——IPI 定向的目标集合。01/10 是 revert "kill mm_cpumask usage"（上游曾把 arm64 的 mm_cpumask 用法去掉），把它恢复回来作为定向基础。
+
+### 8.7 KVM 侧：`HCR_EL2.FB` 与 `kvm-arm.hcr_nofb`（10/10）
+
+```c
+// arch/arm64/include/asm/kvm_emulate.h
+extern bool kvm_hcr_nofb;
+static inline void vcpu_reset_hcr(struct kvm_vcpu *vcpu)
+{
+	vcpu->arch.hcr_el2 = HCR_GUEST_FLAGS;
+	...
+	if (!vcpu_el1_is_32bit(vcpu))
+		vcpu->arch.hcr_el2 |= HCR_TID3;
+	if (unlikely(kvm_hcr_nofb))
+		vcpu->arch.hcr_el2 &= ~HCR_FB;   // ← 去掉 Force Broadcast 位
+}
+```
+
+```c
+// virt/kvm/arm/arm.c
+bool kvm_hcr_nofb;
+static int __init early_hcr_nofb_cfg(char *buf)
+{
+	return strtobool(buf, &kvm_hcr_nofb);
+}
+early_param("kvm-arm.hcr_nofb", early_hcr_nofb_cfg);
+...
+void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+{
+	int *last_ran; kvm_host_data_t *cpu_data; bool flushed = false;
+	...
+	if (*last_ran != vcpu->vcpu_id) {
+		kvm_call_hyp(__kvm_flush_cpu_context, vcpu);
+		*last_ran = vcpu->vcpu_id;
+		flushed = true;
+	}
+	/*
+	 * If FB (Force broadcast) is cleared, we have to nuke the
+	 * vcpu context as well in case it is loaded on to the new
+	 * physical CPU.
+	 */
+	if (unlikely(kvm_hcr_nofb) && vcpu->pre_pcpu != cpu && !flushed)
+		kvm_call_hyp(__kvm_flush_cpu_context, vcpu);
+	vcpu->cpu = cpu;
+	...
+}
+```
+
+**读法**：
+- `vcpu_reset_hcr` 构造 guest 的 `HCR_EL2`；正常 `HCR_GUEST_FLAGS` 带 `HCR_FB`（Force Broadcast：EL1 的 TLBI/IC 会在 IS 域广播）。`kvm-arm.hcr_nofb=1` 时 `&= ~HCR_FB`；
+- `kvm_arch_vcpu_load` 在每次 vCPU 调度上 CPU 时调用：`*last_ran != vcpu->vcpu_id` 路径本来就会 `__kvm_flush_cpu_context`（同一 pCPU 换 vCPU 的优化路径）；**新增**分支：FB 被清 + `vcpu->pre_pcpu != cpu`（vCPU 迁到新物理 CPU）+ 没被前一个分支 flush 过 → 也要 nuke 整个 vCPU 上下文；
+- 原因：**FB 关了之后，guest 的 TLBI 不再广播**——vCPU 换了 pCPU 若不清上下文，新 pCPU 可能留着旧翻译。这就是补丁说的 "nuke the whole vcpu context"。
+
+### 8.8 串起来（读代码时的心智模型）
+
+```
+[Host 用户态] munmap/mprotect → flush_tlb_*()
+    ├─ test_tlbi_ipi_<flag>()? ── 否 → 广播 TLBI（aside1is/vale1is/vae1is）
+    └─ 是 → on_each_cpu_mask(mm_cpumask(mm), ipi_flush_*, arg, true)
+                └─ 每个目标 CPU：本地 TLBI（aside1/vale1/vae1）+ dsb，等全部完成
+[KVM guest] vcpu_reset_hcr: 若 kvm-arm.hcr_nofb → 清 HCR_FB
+            → guest 的 TLBI 不再强制广播
+            → vCPU 迁到新 pCPU：kvm_arch_vcpu_load 里 __kvm_flush_cpu_context 兜底
+```
