@@ -388,3 +388,30 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
             → guest 的 TLBI 不再强制广播
             → vCPU 迁到新 pCPU：kvm_arch_vcpu_load 里 __kvm_flush_cpu_context 兜底
 ```
+
+---
+
+## 9. Host 侧 vs Guest 侧：谁受影响、各自怎么控
+
+| 谁发起的 TLB 失效 | 机制 | 控制点 | 25.03 覆盖？ |
+|---|---|---|---|
+| **Host 自己的进程**（含 QEMU 的 host 用户态 mm） | 主机内核 `flush_tlb_*` → `on_each_cpu_mask(mm_cpumask(mm), …)` | `CONFIG_ARM64_TLBI_IPI` + `disable_tlbflush_is=[page,range,switch,]mm` | ✅ |
+| **Guest 内部**（guest EL1 的 TLBI） | 清 `HCR_EL2.FB`（`kvm-arm.hcr_nofb=1`）+ guest 内 TLBI_IPI | `CONFIG_ARM64_KVM_HCR_NOFB` + `kvm-arm.hcr_nofb=1`；guest 内核也需 TLBI_IPI | ✅ |
+| **KVM stage-2**（VMID TLBI） | `kvm_call_hyp(__kvm_tlb_flush_vmid)` 等，仍广播 | 不在本系列 | ❌ 属 Directed Stage-2 TLBI（v4 未合并） |
+
+### 9.1 Host 侧怎么控
+
+- **`disable_tlbflush_is` 四个 bit 就是控制旋钮**：`mm`/`range`/`page` 分别让对应路径走 IPI，`switch` 控制 `switch_mm` 时是否清 `mm_cpumask` + `local_flush_tlb_mm`；不选就保持广播。
+- **目标集合 = `mm_cpumask(mm)`**（01/10 恢复）：只 IPI 跑过该 host mm 的 CPU（例如 QEMU 线程所在的 pCPU）。
+- **默认关闭**（`CONFIG_ARM64_TLBI_IPI default n`）：不配置 → 零影响。
+
+### 9.2 Guest 对 host 的影响怎么控
+
+- **FB 置位时**：guest EL1 的 TLBI/IC 在 Inner Shareable 域广播 → 打到**全 host CPU**（Kunpeng 920 128 核都在同一 IS 域）——这就是 guest 对 host 的噪声污染。
+- **清 FB 后**：guest 的广播型 TLBI 变成本地语义；guest 必须靠自己的 TLBI_IPI（guest `mm_cpumask` → SGI 到其他 vCPU）通知其他 vCPU——这些 SGI 只到 vCPU 所在 pCPU，**不再打搅无关 host CPU**。
+- **代价/正确性**：FB 清掉后 vCPU 换 pCPU 可能留旧翻译 → 10/10 在 `kvm_arch_vcpu_load` 里 `__kvm_flush_cpu_context` 兜底；guest 若没启用 TLBI_IPI（仍发广播 TLBI），FB=0 会让它变本地失效 → 漏刷，**必须配套**（guest 内核也要 `CONFIG_ARM64_TLBI_IPI` + 相应 `disable_tlbflush_is` 配置）。
+
+### 9.3 没覆盖的：KVM stage-2
+
+- 25.03 的优化**不改变 KVM 自己的 stage-2 失效**（VMID TLBI 广播）；那由 **Directed Stage-2 TLBI**（v4 未合并）处理，且后者有 VFIO/Realm/pinned 等排除。
+- 如果 host 噪声主要来自 KVM stage-2（guest 频繁 mmap/munmap/内存热迁移），25.03 这套不够，需要 Directed Stage-2。
