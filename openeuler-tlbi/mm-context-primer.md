@@ -253,7 +253,7 @@ __cpu_disable()          → clear_tasks_mm_cpumask(cpu)
 
 ---
 
-## 8. 补充问答：`mm_cpumask` 清理时机 & IPI 中断路径
+## 7. 补充问答：`mm_cpumask` 清理时机 & IPI 中断路径
 
 ### 8.1 `mm_cpumask` 什么时候清？
 
@@ -290,7 +290,7 @@ on_each_cpu_mask(mm_cpumask(mm), ipi_flush_tlb_mm, arg, true)
 
 ---
 
-## 9. 参考
+## 8. 参考
 
 - 补丁 01/10（mm_cpumask 恢复）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/NWEVFKEWWJCTTEOPXG7RW5XZIGFCL4XG/
 - 补丁 02/10（boot param + 实现）：https://mailweb.openeuler.org/hyperkitty/list/kernel@openeuler.org/message/XUBD3BU4G4PNWV3JPQ7NUZM254VZ5C2T/
