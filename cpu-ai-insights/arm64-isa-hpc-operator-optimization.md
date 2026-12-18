@@ -495,6 +495,111 @@ sha256          131698.61k   465843.52k  1017248.26k  1432769.54k  1685301.27k  
 
 ---
 
+## 11. 附：大模型数值类型选择（int8 / fp16 / bf16 / fp8 / int4 的判断依据）
+
+> 一句话指导思想：**精度选择是"任务精度 × 数值范围 × 内存/带宽/算力 × 硬件内核支持"的多目标权衡；不是越低越省，也不是越高越好。先保正确性（范围/溢出/累加），再按瓶颈（访存 vs 计算）和敏感度分层降精度。**
+
+### 11.1 先看数字格式本身：范围与精度是两件事
+
+| 格式 | 位宽（符号/指数/尾数） | 动态范围（约） | 有效精度（约） | 典型用途 | 关键风险 |
+|---|---|---|---|---|---|
+| FP32 | 1/8/23 | ±3.4e38，最小正规 ~1.2e-38 | ~7 位十进制 | 基线、master 权重、优化器状态、归约/softmax/LayerNorm/loss | 显存/带宽 4 字节/元素 |
+| TF32 | 1/8/10（仅矩阵乘输入舍入，FP32 累加） | 同 FP32 范围 | ~3 位 | NVIDIA GPU 上替代 FP32 matmul | 仅 NV 平台；非存储格式 |
+| FP16 | 1/5/10 | ±65504，最小正规 ~6.1e-5；更小会 subnormal/下溢 | ~3.3 位 | 推理/训练（配 loss scaling）、GPU 常见 | **范围窄**：大激活溢出、小梯度下溢；必须 loss scaling + FP32 累加 |
+| BF16 | 1/8/7 | **同 FP32**（±3.4e38） | ~2.4 位 | 现代 LLM 训练/推理默认；CPU/GPU/TPU 广泛 | 尾数少，对精度极敏感的小算子/归约不宜单独用 |
+| FP8 E4M3 | 1/4/3（FN） | ±448 | ~2 位 | 推理权重/激活、训练前向（需 scaling） | 范围小，必须 per-tensor/per-block scale |
+| FP8 E5M2 | 1/5/2 | ±57344（含 Inf/NaN） | ~1.4 位 | 训练反向梯度（范围比 E4M3 大） | 精度最粗；需 scale/延迟缩放 |
+| INT8 | 8-bit 整数（±127 或 0–255） | 线性映射由 scale 决定 | 256 级 | 推理主力（W8A8 / 权重 only）、QAT | 离群值（outlier）敏感；必须 scale/zero-point；乘→int32 |
+| INT4/NF4 | 4-bit（16 级） | 由 group scale 决定 | 16 级 | 推理权重 only（GPTQ/AWQ/QLoRA NF4）、极低内存 | 精度降幅大，需 group-wise scale/校准；常需反量化到 int8/bf16 再算 |
+| FP4/MXFP4 | 4-bit 浮点（E2M1 等） | 极小 | 极粗 | 最新 GPU 推理/训练实验、OCP microscaling | 生态/内核新，任务精度需严格验证 |
+
+**两个铁律**：
+1. **动态范围 vs 精度**：深度学习（尤其 LLM 的激活/梯度）对**指数范围**比对尾数精度更敏感——所以同样 16 位，**BF16 通常比 FP16 更适合训练/LLM**（同 FP32 范围，牺牲尾数）；FP16 需要 loss scaling 防下溢/溢出。
+2. **乘法低精度、累加高精度**：`int8×int8 → int32`、`fp16/bf16/fp8 → fp32` 累加；softmax/LayerNorm/RMSNorm/loss/归约保持 FP32；否则累加溢出或精度塌陷（GPU Tensor Core/CPU SDOT/I8MM/SME 都是这样设计的）。
+
+### 11.2 判断流程（决策树）
+
+```mermaid
+flowchart TB
+  A["开始：训练还是推理？"] --> B{"训练？"}
+  B -- "是" --> C["默认：BF16 计算 + FP32 master 权重/优化器状态/归约<br/>（无 BF16 时 FP16 + loss scaling）"]
+  C --> D{"硬件/框架支持<br/>FP8 训练？"}
+  D -- "是" --> E["FP8 前向 E4M3 + 反向 E5M2 + scaling<br/>(per-tensor 延迟缩放 / per-block 缩放)<br/>先小规模验证 loss 稳定性"]
+  D -- "否" --> F["保持 BF16；敏感层/归约 FP32"]
+  B -- "否（推理）" --> G["基线：BF16/FP16（质量最稳）"]
+  G --> H{"瓶颈是什么？"}
+  H -- "访存受限（decode/GEMV、内存放不下）" --> I["权重 only 降位：INT8 → INT4/FP8 weights<br/>+ group/per-channel scale + 反量化内核<br/>KV cache 可 FP8/INT8（带 per-head scale）"]
+  H -- "计算受限（prefill/大 batch GEMM）" --> J["W8A8：FP8 或 INT8（需硬件算力内核）<br/>per-token 激活 + per-channel 权重<br/>outlier 层保留高精度"]
+  I --> K["验证：困惑度/下游任务/长上下文/生成质量<br/>+ 延迟/内存/tokens/s + 内核支持"]
+  J --> K
+  E --> K
+  F --> K
+  K --> L{"达标？"}
+  L -- "是" --> M["上线，保留高精度回退路径"]
+  L -- "否" --> N["回退更高精度 / 更细粒度 scale / 混合精度分层"]
+```
+
+### 11.3 训练 vs 推理：各组件该用什么精度
+
+| 组件 | 训练 | 推理 | 说明 |
+|---|---|---|---|
+| **权重（master）** | FP32（或 BF16 + FP32 残差/优化器状态） | BF16/FP16 或 INT8/INT4/FP8（量化） | 训练更新需要高精度累加；推理只读可压缩 |
+| **前向/反向计算** | BF16（首选）或 FP16+loss scaling；FP8（新硬件+框架） | BF16/FP16；INT8/FP8（内核支持时） | 矩阵乘走 Tensor Core/SDOT/I8MM/SME；乘低精、累加 FP32/int32 |
+| **梯度** | BF16/FP16；FP8 用 E5M2（范围大） | — | 梯度动态范围大，FP16 需 loss scaling；FP8 梯度需 scaling |
+| **优化器状态（Adam m/v）** | FP32（或 8-bit optimizer/ZeRO 分片） | — | 对更新误差敏感，通常保留 FP32 |
+| **归约/softmax/LayerNorm/RMSNorm/loss** | FP32 | 推荐 FP32（或局部 FP32 累加） | 数值稳定性关键；别在 FP16 里做长归约 |
+| **激活 / KV cache** | BF16/FP16 | BF16/FP16；FP8/INT8 KV（长上下文省显存） | KV cache 用 per-head/group scale；注意长上下文误差累积 |
+| **Embedding / 输出层 logits** | FP32/FP16 视规模；输出层常保留高精度 | 通常保留 BF16/FP16，除非量化校准充分 | 词表大、logits 影响采样；首/尾层对量化更敏感 |
+| **偏置/小参数/短向量** | FP32 | 尽量高精度 | 低精度收益小、风险大 |
+
+### 11.4 分层/敏感度：不要"一刀切"
+
+- **比较耐受**：MLP/Attention 的大线性层权重矩阵（参数量大、冗余高）→ 量化收益最大；
+- **更敏感**：LayerNorm/RMSNorm 参数与激活、attention softmax/缩放、残差流（常有 outlier 通道）、首层/末层、输出分类头、小维度算子、长上下文中的 KV 值；
+- **离群值（outliers）**：LLM 少数激活通道可达均值的数百倍 → 导致 per-tensor int8/fp8 误差爆炸。应对：
+  - 更细粒度：per-channel（权重）/ per-token（激活）/ per-group（int4 常见 32/64/128）；
+  - 算法：SmoothQuant（把激活难度迁移到权重）、AWQ（保护显著通道）、GPTQ（Hessian 误差补偿）、LLM.int8() 的 outlier 混合精度通道；
+  - 混合精度：离群通道/敏感层保持 FP16/BF16，其余量化。
+
+### 11.5 硬件与内核是"能不能落"的一票否决项
+
+低精度只有在**目标硬件有高效内核**时才转化为速度：
+- **Arm CPU**：INT8 `SDOT/UDOT`（Armv8.2 DotProd）、`SMMLA/UMMLA`（Armv8.6 I8MM）、BF16 `BFDOT/BFMMLA`、FP16 `FMLA`、SME/SME2 外积/多向量、FP8（Armv9.5 起）；KleidiAI 的微内核按 dtype+arch feature 分变体（Neon/SVE/SME2 的 int8/bf16/f16/转置/反量化融合）；
+- **GPU**：Tensor Core 支持 FP16/BF16/TF32/FP8（Hopper/Blackwell）、FP4（Blackwell）；INT8 Tensor Core；没有对应低精度指令时，反量化回 FP16 的开销可能吃掉收益；
+- **访存 vs 算力**：decode（batch=1）是访存受限，**权重位宽减半 ≈ 速度翻倍**（INT8/INT4/FP8 权重收益立竿见影）；prefill/大 batch 是计算受限，必须用硬件支持的低精度 GEMM（FP8/INT8 Tensor Core / SME2）否则转换开销反而拖慢；
+- 还要看 **packing/布局/scale 开销**、**对齐**、**多线程/NUMA**、**算子融合（dequant+GEMM / GEMM+epilogue）**。
+
+### 11.6 评估与落地纪律
+
+1. **基线**：FP32 或 BF16 参考；记录困惑度/任务分、延迟、内存、tokens/s；
+2. **单点降精度**：一次只改一个组件（权重→激活→KV→梯度/优化器），定位哪一步开始掉点；
+3. **校准数据**代表真实分布（领域/长度/多语言），覆盖长上下文/边界输入；
+4. **看任务指标**（LLM：perplexity、MMLU/GSM8K 等、长上下文 needle、生成重复/截断/拒答；CV/语音看各自任务），不只看 MSE；
+5. **稳定性**：NaN/Inf/溢出/下溢、loss 曲线震荡（尤其 FP16/FP8 训练）、不同 seed/硬件的一致性；
+6. **性能**：区分 prefill/decode、batch 大小、是否 compute-bound；确认内核实际走了哪条路径（Arm HWCAP / GPU kernel 名称 / KleidiAI kernel feature 日志）；
+7. **保留回退**：高精度权重/路径可切换；量化方案带版本/校准信息。
+
+### 11.7 业界默认配方（经验值）
+
+- **LLM 预训练**：BF16 计算 + FP32 master 权重/优化器/归约（Megatron/DeepSpeed 主流）；无 BF16 的老硬件用 FP16 + dynamic loss scaling；前沿硬件用 FP8 混合精度（E4M3 前向 + E5M2 梯度 + per-tensor/per-block scaling，如 DeepSeek-V3 细粒度 FP8 训练、NVIDIA Transformer Engine）；
+- **微调**：BF16 LoRA/full FT；省显存用 QLoRA（NF4 基座 + BF16 adapter）或 INT8 基座；
+- **推理**：BF16/FP16 基线；显存/带宽受限用权重-only INT8（per-channel）→ INT4（GPTQ/AWQ，group 128/64）；计算受限 prefill 用 W8A8 FP8/INT8（per-token 激活 + per-channel 权重 + outlier 保护）；KV cache 默认 FP16/BF16，长上下文可 FP8/INT8 per-head；
+- **CPU 推理**：优先 BF16/FP16（若支持）→ INT8（SDOT/I8MM/SME2，KleidiAI/llama.cpp Q8_0/Q4_0 等微内核）→ 权重-only INT4 需反量化内核；FP32 保底兼容所有 ARM64。
+
+### 11.8 九条指导思想（速记）
+
+1. **任务精度优先**：精度是手段，任务指标是验收标准；
+2. **范围优先于精度**：动态范围不够先溢出/下溢；BF16 常优于 FP16；
+3. **乘低精、累加高精**：int8→int32，fp16/bf16/fp8→fp32；
+4. **分层分组件**：权重/激活/梯度/KV/优化器状态分别选；
+5. **细粒度 + 离群保护**：per-channel/per-token/per-group/block scale；
+6. **训练保守、推理激进**：训练保 FP32 关键路径；推理优先压权重/KV；
+7. **看硬件内核与 roofline**：访存受限降位宽直接换速度；计算受限要硬件低精度算力；
+8. **单变量验证 + 回退**：一次降一处，确认不达标能退回；
+9. **稳定性与合规**：loss scaling/NaN/校准数据/版本/安全隔离（机密计算场景）。
+
+---
+
 ## 附：一页速记（Cheat Sheet）
 
 ```
